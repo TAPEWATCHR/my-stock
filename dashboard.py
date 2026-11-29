@@ -4,7 +4,6 @@ import sqlite3
 import altair as alt
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 import FinanceDataReader as fdr
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -40,42 +39,16 @@ def get_data():
         conn.close()
     return df
 
-def get_rs_history(ticker):
-    if not os.path.exists(DB_NAME):
-        return pd.DataFrame()
-    conn = sqlite3.connect(DB_NAME)
-    try:
-        hist = pd.read_sql(
-            "SELECT * FROM rs_history WHERE symbol = ? ORDER BY date ASC",
-            conn,
-            params=(ticker,),
-        )
-    except Exception:
-        hist = pd.DataFrame()
-    conn.close()
-    return hist
-
 @st.cache_data(ttl=86400)
-def _market_by_ticker():
-    if not os.path.exists(DB_NAME):
-        return {}
-    conn = sqlite3.connect(DB_NAME)
+def translate_text(text):
+    if not text:
+        return ""
     try:
-        df = pd.read_sql("SELECT * FROM krx_tickers_cache", conn)
-        t_col = "Code" if "Code" in df.columns else "Symbol"
-        market_dict = df.set_index(df[t_col].astype(str).str.zfill(6))["Market"].to_dict()
+        if len(text) > 4000:
+            text = text[:4000]
+        return GoogleTranslator(source='en', target='ko').translate(text)
     except Exception:
-        market_dict = {}
-    finally:
-        conn.close()
-    return market_dict
-
-def tradingview_symbol(ticker):
-    """한국 주식 TradingView 심볼 (KOSPI→KRX, KOSDAQ→KOSDAQ)."""
-    code = str(ticker).strip().zfill(6)
-    market = _market_by_ticker().get(code, "KOSPI")
-    prefix = "KOSDAQ" if market == "KOSDAQ" else "KRX"
-    return f"{prefix}:{code}"
+        return None
 
 def format_adv(val):
     try:
@@ -89,7 +62,6 @@ def format_adv(val):
         return "0원"
 
 def grade_filter_ui(label, session_key, default=None):
-    """A~E 등급을 동그라미 버튼으로 노출·토글."""
     if default is None:
         default = ["A", "B", "C"]
     if session_key not in st.session_state:
@@ -113,13 +85,11 @@ def grade_filter_ui(label, session_key, default=None):
     return st.session_state[session_key]
 
 def sector_filter_ui(all_sectors):
-    """섹터(업종) 멀티 선택 - 접기/펼치기 및 전체선택 기능 적용"""
     if "sector_sel" not in st.session_state:
         st.session_state.sector_sel = list(all_sectors)
 
     with st.expander("📊 섹터(업종) 필터", expanded=False):
         is_all = len(st.session_state.sector_sel) == len(all_sectors)
-        
         if st.button(f"{'●' if is_all else '○'} 전체 선택 / 해제", key="sector_all_btn", use_container_width=True):
             st.session_state.sector_sel = [] if is_all else list(all_sectors)
             st.rerun()
@@ -135,60 +105,9 @@ def sector_filter_ui(all_sectors):
                     else:
                         st.session_state.sector_sel.append(sec)
                     st.rerun()
-                    
     return st.session_state.sector_sel
 
-def get_gsheet_conn():
-    return st.connection("gsheets", type=GSheetsConnection)
-
-def get_favorites_from_gsheet():
-    try:
-        conn = get_gsheet_conn()
-        df = conn.read(worksheet="시트1", ttl=0)
-        if 'symbol' in df.columns:
-            return df['symbol'].dropna().tolist()
-        return []
-    except Exception:
-        return []
-
-def toggle_favorite_gsheet(symbol):
-    try:
-        conn = get_gsheet_conn()
-        favs = get_favorites_from_gsheet()
-        if symbol in favs:
-            favs.remove(symbol)
-        else:
-            favs.append(symbol)
-        new_df = pd.DataFrame(favs, columns=['symbol'])
-        conn.update(worksheet="시트1", data=new_df)
-        st.cache_data.clear()
-        return True
-    except Exception as e:
-        st.error(f"🚨 구글 시트 저장 실패: {e}")
-        return False
-
-@st.cache_data(ttl=3600)
-def get_fin_data(ticker):
-    if not FMP_API_KEY: return [], [], [], {}
-    try:
-        url_is_ann = f"https://financialmodelingprep.com/stable/income-statement?symbol={ticker}&period=annual&limit=5&apikey={FMP_API_KEY}"
-        is_ann = requests.get(url_is_ann).json()
-        
-        url_bs_ann = f"https://financialmodelingprep.com/stable/balance-sheet-statement?symbol={ticker}&period=annual&limit=5&apikey={FMP_API_KEY}"
-        bs_ann = requests.get(url_bs_ann).json()
-        
-        url_is_qtr = f"https://financialmodelingprep.com/stable/income-statement?symbol={ticker}&period=quarter&limit=12&apikey={FMP_API_KEY}"
-        is_qtr = requests.get(url_is_qtr).json()
-        
-        url_prof = f"https://financialmodelingprep.com/stable/profile?symbol={ticker}&apikey={FMP_API_KEY}"
-        p_res = requests.get(url_prof).json()
-        info = p_res[0] if p_res and isinstance(p_res, list) else {}
-        
-        return is_ann, bs_ann, is_qtr, info
-    except: return [], [], [], {}
-
 def render_custom_plotly_chart(ticker, tf_choice="일간"):
-    """Plotly 커스텀 캔들스틱 및 거래량 차트 렌더링"""
     try:
         start_date = (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
         df_price = fdr.DataReader(ticker, start_date)
@@ -246,16 +165,17 @@ def run_dashboard():
     st.markdown("""
         <style>
         .block-container { padding-top: 1rem; padding-bottom: 1rem; }
+        .overview-panel { background-color: #1e2530; padding: 15px; border-radius: 8px; border: 1px solid #2d3748; color: #e2e8f0; }
         </style>
     """, unsafe_allow_html=True)
 
     init_db()
     df = get_data()
     if df.empty:
-        st.warning("데이터가 없습니다. 데이터 업데이트를 먼저 실행해주세요.")
+        st.warning("데이터베이스가 비어 있습니다. 터미널에서 python kr_update_data.py를 실행해 주세요.")
         return
 
-    all_sectors = sorted(df["industry"].dropna().unique().tolist())
+    all_sectors = sorted(df["industry"].dropna().unique().tolist()) if "industry" in df.columns else []
 
     with st.sidebar:
         is_mobile = st.toggle("📱 모바일 화면 최적화", value=False)
@@ -342,21 +262,26 @@ def run_dashboard():
             t_info = f_df[f_df["symbol"] == selected_ticker].iloc[0]
             st.markdown(f"### 📌 {t_info['name']} ({t_info['symbol']}) 상세 분석")
             
-            t_chart, t_fin = st.tabs(["📊 차트 분석", "📋 재무 정보"])
+            t_chart, t_biz = st.tabs(["📊 차트 분석", "📋 기업 개요"])
             
             with t_chart:
                 tf_choice = st.radio("주기 선택", ["일간", "주간"], horizontal=True, key="tf_choice_radio")
                 render_custom_plotly_chart(selected_ticker, tf_choice)
                 
-            with t_fin:
-                st.write("재무 정보 및 FMP 연동 영역")
-                is_ann, bs_ann, is_qtr, info = get_fin_data(selected_ticker)
-                if info:
-                    st.json(info)
+            with t_biz:
+                desc_en = t_info.get("description", "") if "description" in t_info else ""
+                if desc_en:
+                    st.markdown(f'<div class="overview-panel" style="margin-bottom: 20px;"><strong>[영문 원문]</strong><br><br>{desc_en}</div>', unsafe_allow_html=True)
+                    with st.spinner("AI가 회사 개요를 번역 중입니다..."):
+                        desc_ko = translate_text(desc_en)
+                    if desc_ko:
+                        st.markdown(f'<div class="overview-panel"><strong>[🇰🇷 한글 번역]</strong><br><br>{desc_ko}</div>', unsafe_allow_html=True)
+                    else:
+                        st.warning("⚠️ 번역 서버 일시 부하로 원문을 참고해주세요.")
                 else:
-                    st.info("FMP 재무 데이터를 불러올 수 없습니다.")
+                    st.info("해당 기업의 개요 정보가 제공되지 않습니다.")
         else:
-            st.info("👈 왼쪽 스크리닝 결과 테이블에서 종목을 선택하면 상세 차트와 재무 정보를 확인할 수 있습니다.")
+            st.info("👈 왼쪽 스크리닝 결과 테이블에서 종목을 선택하면 상세 차트와 기업 개요를 확인할 수 있습니다.")
 
 if __name__ == "__main__":
     run_dashboard()
