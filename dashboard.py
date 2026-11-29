@@ -1,20 +1,15 @@
 # -*- coding: utf-8 -*-
 import os
 import sqlite3
-import altair as alt
 import pandas as pd
 import streamlit as st
-import FinanceDataReader as fdr
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import streamlit.components.v1 as components
+import requests
 from datetime import datetime, timedelta
 from deep_translator import GoogleTranslator
 from streamlit_gsheets import GSheetsConnection
 
-# 환경 변수에서 API 키 로드
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
-DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
-
 DB_NAME = "ibd_system.db"
 GRADES = ["A", "B", "C", "D", "E"]
 
@@ -39,6 +34,33 @@ def get_data():
         conn.close()
     return df
 
+def get_market_distribution_data():
+    if not os.path.exists(DB_NAME):
+        return pd.DataFrame()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        df = pd.read_sql("SELECT * FROM market_index_daily ORDER BY Date DESC", conn)
+    except Exception:
+        df = pd.DataFrame()
+    finally:
+        conn.close()
+    return df
+
+def get_rs_history(ticker):
+    if not os.path.exists(DB_NAME):
+        return pd.DataFrame()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        hist = pd.read_sql(
+            "SELECT * FROM rs_history WHERE symbol = ? ORDER BY date ASC",
+            conn,
+            params=(ticker,),
+        )
+    except Exception:
+        hist = pd.DataFrame()
+    conn.close()
+    return hist
+
 @st.cache_data(ttl=86400)
 def translate_text(text):
     if not text:
@@ -54,12 +76,14 @@ def format_adv(val):
     try:
         val = float(val)
         if val >= 1e12:
-            return f"{val/1e12:.2f}조 원"
-        if val >= 1e8:
-            return f"{val/1e8:.2f}억 원"
-        return f"{val:,.0f}원"
+            return f"${val/1e12:.2f}조"
+        if val >= 1e9:
+            return f"${val/1e9:.2f}B"
+        if val >= 1e6:
+            return f"${val/1e6:.2f}M"
+        return f"${val:,.0f}"
     except Exception:
-        return "0원"
+        return "$0"
 
 def grade_filter_ui(label, session_key, default=None):
     if default is None:
@@ -107,61 +131,56 @@ def sector_filter_ui(all_sectors):
                     st.rerun()
     return st.session_state.sector_sel
 
-def render_custom_plotly_chart(ticker, tf_choice="일간"):
+def render_tradingview_chart(ticker):
+    """TradingView 위젯 차트 렌더링"""
+    tv_symbol = ticker.replace('-', '.')
+    widget_html = f"""
+    <div class="tradingview-widget-container" style="height:500px;width:100%">
+      <div id="tradingview_chart" style="height:100%;width:100%"></div>
+      <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
+      <script type="text/javascript">
+      new TradingView.widget(
+      {{
+        "width": "100%",
+        "height": "500",
+        "symbol": "{tv_symbol}",
+        "interval": "D",
+        "timezone": "Etc/UTC",
+        "theme": "dark",
+        "style": "1",
+        "locale": "kr",
+        "toolbar_bg": "#f1f3f6",
+        "enable_publishing": false,
+        "allow_symbol_change": true,
+        "container_id": "tradingview_chart"
+      }});
+      </script>
+    </div>
+    """
+    components.html(widget_html, height=520)
+
+@st.cache_data(ttl=3600)
+def get_fin_data(ticker):
+    if not FMP_API_KEY: return [], [], [], {}
     try:
-        start_date = (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
-        df_price = fdr.DataReader(ticker, start_date)
-        if df_price.empty:
-            st.warning("차트 데이터를 불러올 수 없습니다.")
-            return
-
-        if tf_choice == "주간":
-            df_price = df_price.resample('W').agg({
-                'Open': 'first',
-                'High': 'max',
-                'Low': 'min',
-                'Close': 'last',
-                'Volume': 'sum'
-            }).dropna()
-
-        df_price['MA50'] = df_price['Close'].rolling(window=50).mean()
-        df_price['MA200'] = df_price['Close'].rolling(window=200).mean()
-
-        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.03)
-
-        fig.add_trace(go.Candlestick(
-            x=df_price.index,
-            open=df_price['Open'],
-            high=df_price['High'],
-            low=df_price['Low'],
-            close=df_price['Close'],
-            name='OHLC',
-            increasing_line_color='#ffffff', increasing_fillcolor='#161C27',
-            decreasing_line_color='#ef5350', decreasing_fillcolor='#ef5350'
-        ), row=1, col=1)
-
-        fig.add_trace(go.Scatter(x=df_price.index, y=df_price['MA50'], line=dict(color='#ffa726', width=1.5), name='MA 50'), row=1, col=1)
-        fig.add_trace(go.Scatter(x=df_price.index, y=df_price['MA200'], line=dict(color='#29b6f6', width=1.5), name='MA 200'), row=1, col=1)
-
-        colors = ['#ef5350' if row['Close'] >= row['Open'] else '#26a69a' for index, row in df_price.iterrows()]
-        fig.add_trace(go.Bar(x=df_price.index, y=df_price['Volume'], marker_color=colors, name='Volume'), row=2, col=1)
-
-        fig.update_layout(
-            template='plotly_dark',
-            paper_bgcolor='#161C27',
-            plot_bgcolor='#161C27',
-            margin=dict(l=10, r=10, t=30, b=10),
-            height=500,
-            xaxis_rangeslider_visible=False,
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-        )
-        fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "sun"])])
-        st.plotly_chart(fig, use_container_width=True)
-    except Exception as e:
-        st.error(f"차트 렌더링 중 오류 발생: {e}")
+        url_is_ann = f"https://financialmodelingprep.com/stable/income-statement?symbol={ticker}&period=annual&limit=5&apikey={FMP_API_KEY}"
+        is_ann = requests.get(url_is_ann).json()
+        
+        url_bs_ann = f"https://financialmodelingprep.com/stable/balance-sheet-statement?symbol={ticker}&period=annual&limit=5&apikey={FMP_API_KEY}"
+        bs_ann = requests.get(url_bs_ann).json()
+        
+        url_is_qtr = f"https://financialmodelingprep.com/stable/income-statement?symbol={ticker}&period=quarter&limit=12&apikey={FMP_API_KEY}"
+        is_qtr = requests.get(url_is_qtr).json()
+        
+        url_prof = f"https://financialmodelingprep.com/stable/profile?symbol={ticker}&apikey={FMP_API_KEY}"
+        p_res = requests.get(url_prof).json()
+        info = p_res[0] if p_res and isinstance(p_res, list) else {}
+        
+        return is_ann, bs_ann, is_qtr, info
+    except: return [], [], [], {}
 
 def run_dashboard():
-    st.set_page_config(layout="wide", page_title="한국 주도주 수급 종합 터미널")
+    st.set_page_config(layout="wide", page_title="미국 주도주 수급 종합 터미널 (IBD)")
     st.markdown("""
         <style>
         .block-container { padding-top: 1rem; padding-bottom: 1rem; }
@@ -172,16 +191,38 @@ def run_dashboard():
     init_db()
     df = get_data()
     if df.empty:
-        st.warning("데이터베이스가 비어 있습니다. 터미널에서 python kr_update_data.py를 실행해 주세요.")
+        st.warning("데이터베이스가 비어 있습니다. 터미널에서 python update_data.py를 실행해 주세요.")
         return
 
     all_sectors = sorted(df["industry"].dropna().unique().tolist()) if "industry" in df.columns else []
 
+    # 시장 수급 상태 데이터 로드
+    df_market = get_market_distribution_data()
+
     with st.sidebar:
+        st.header("📊 시장 수급 상태 (오닐 IBD)")
+        if not df_market.empty:
+            for idx_code in df_market['index_code'].unique():
+                sub_m = df_market[df_market['index_code'] == idx_code].head(25)
+                acc_cnt = sub_m['IsAccumulation'].sum()
+                dist_cnt = sub_m['IsDistribution'].sum()
+                
+                status_text = "✅ 정상"
+                if dist_cnt >= 5:
+                    status_text = "🚨 위험 (상승추세 꺾임)"
+                elif dist_cnt >= 3:
+                    status_text = "⚠️ 경계 (주의 필요)"
+                
+                st.markdown(f"**[{idx_code}]** 상태: {status_text}")
+                st.caption(f"최근 25거래일 | 매집일: {acc_cnt}회 | 분산일: {dist_cnt}회")
+        else:
+            st.info("시장 지수 수급 데이터가 없습니다.")
+
+        st.markdown("---")
         is_mobile = st.toggle("📱 모바일 화면 최적화", value=False)
         st.header("필터링 기준 설정")
-        min_p = st.number_input("최소 주가 (원)", value=1000.0)
-        min_adv_m = st.number_input("최소 거래대금 (억원)", value=10.0)
+        min_p = st.number_input("최소 주가 ($)", value=5.0)
+        min_adv_m = st.number_input("최소 거래대금 ($M)", value=1.0)
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
         ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 70)
         sector_sel = sector_filter_ui(all_sectors)
@@ -196,31 +237,25 @@ def run_dashboard():
     mask = (
         (df["price"] >= min_p)
         & (df["rs_score"] >= rs_m)
-        & (df["adv_50"] >= min_adv_m * 100000000)
+        & (df["adv_50"] >= min_adv_m * 1000000)
         & (df["industry_rs_score"] >= ind_rs_m)
         & (df["smr_grade"].isin(smr_sel))
         & (df["ad_grade"].isin(ad_sel))
         & (df["industry"].isin(sector_sel))
     )
 
-    if use_ma50_filter and "ma_50" in df.columns:
-        mask = mask & (df["price"] >= df["ma_50"])
-    if use_high52w_filter and "high_52w" in df.columns:
-        mask = mask & (df["price"] >= df["high_52w"] * 0.85)
-
     f_df = df[mask].sort_values("rs_score", ascending=False).copy()
     display_df = f_df.copy()
     display_df["adv_50"] = display_df["adv_50"].apply(format_adv)
     display_df = display_df[
         [
-            "symbol", "name", "price", "rs_score", "industry_rs_score",
+            "symbol", "price", "rs_score", "industry_rs_score",
             "smr_grade", "ad_grade", "adv_50", "industry",
         ]
     ]
     display_df.rename(
         columns={
             "symbol": "종목코드",
-            "name": "종목명",
             "price": "현재가",
             "adv_50": "50일평균대금",
             "rs_score": "가중RS",
@@ -233,7 +268,7 @@ def run_dashboard():
     )
 
     if is_mobile:
-        st.subheader(f"주도주 스크리닝 결과 ({len(display_df)})")
+        st.subheader(f"미국 주도주 스크리닝 결과 ({len(display_df)})")
         sel_row = st.dataframe(
             display_df, hide_index=True, on_select="rerun",
             selection_mode="single-row", height=300, use_container_width=True,
@@ -242,7 +277,7 @@ def run_dashboard():
     else:
         col_l, col_r = st.columns([4, 5])
         with col_l:
-            st.subheader(f"주도주 스크리닝 결과 ({len(display_df)})")
+            st.subheader(f"미국 주도주 스크리닝 결과 ({len(display_df)})")
             sel_row = st.dataframe(
                 display_df, hide_index=True, on_select="rerun",
                 selection_mode="single-row", height=750, use_container_width=True,
@@ -260,26 +295,26 @@ def run_dashboard():
     with detail_container:
         if selected_ticker:
             t_info = f_df[f_df["symbol"] == selected_ticker].iloc[0]
-            st.markdown(f"### 📌 {t_info['name']} ({t_info['symbol']}) 상세 분석")
+            st.markdown(f"### 📌 {selected_ticker} 상세 분석")
             
-            t_chart, t_biz = st.tabs(["📊 차트 분석", "📋 기업 개요"])
+            t_chart, t_biz = st.tabs(["📊 차트 분석", "📋 기업 개요 및 재무"])
             
             with t_chart:
-                tf_choice = st.radio("주기 선택", ["일간", "주간"], horizontal=True, key="tf_choice_radio")
-                render_custom_plotly_chart(selected_ticker, tf_choice)
+                render_tradingview_chart(selected_ticker)
                 
             with t_biz:
-                desc_en = t_info.get("description", "") if "description" in t_info else ""
-                if desc_en:
-                    st.markdown(f'<div class="overview-panel" style="margin-bottom: 20px;"><strong>[영문 원문]</strong><br><br>{desc_en}</div>', unsafe_allow_html=True)
-                    with st.spinner("AI가 회사 개요를 번역 중입니다..."):
-                        desc_ko = translate_text(desc_en)
-                    if desc_ko:
-                        st.markdown(f'<div class="overview-panel"><strong>[🇰🇷 한글 번역]</strong><br><br>{desc_ko}</div>', unsafe_allow_html=True)
-                    else:
-                        st.warning("⚠️ 번역 서버 일시 부하로 원문을 참고해주세요.")
+                is_ann, bs_ann, is_qtr, info = get_fin_data(selected_ticker)
+                if info and isinstance(info, dict):
+                    desc_en = info.get("description", "")
+                    st.markdown(f"**회사명:** {info.get('companyName', selected_ticker)} | **섹터:** {info.get('sector', '')} | **시가총액:** ${info.get('mktCap', 0):,.0f}")
+                    if desc_en:
+                        st.markdown(f'<div class="overview-panel" style="margin-bottom: 20px;"><strong>[영문 원문 개요]</strong><br><br>{desc_en}</div>', unsafe_allow_html=True)
+                        with st.spinner("AI가 회사 개요를 번역 중입니다..."):
+                            desc_ko = translate_text(desc_en)
+                        if desc_ko:
+                            st.markdown(f'<div class="overview-panel"><strong>[🇰🇷 한글 번역 개요]</strong><br><br>{desc_ko}</div>', unsafe_allow_html=True)
                 else:
-                    st.info("해당 기업의 개요 정보가 제공되지 않습니다.")
+                    st.info("FMP API에서 상세 프로필 정보를 불러올 수 없습니다.")
         else:
             st.info("👈 왼쪽 스크리닝 결과 테이블에서 종목을 선택하면 상세 차트와 기업 개요를 확인할 수 있습니다.")
 
