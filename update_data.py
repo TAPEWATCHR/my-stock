@@ -312,8 +312,13 @@ def update_database():
         snapshot_df = pd.DataFrame(snapshot_rows).merge(final_df[['symbol', 'ad_grade', 'smr_grade', 'rs_score', 'industry_rs_score']], on='symbol', how='left')
         snapshot_df.to_sql('security_snapshot', conn, if_exists='replace', index=False)
     
+    # 💡 [DB 용량 관리 추가] 1년(365일) 지난 rs_history 데이터 삭제 후 물리적 파일 크기 압축 (100MB 초과 방지)
+    conn.execute("DELETE FROM rs_history WHERE date < date('now', '-365 days')")
+    conn.commit()
+    conn.execute("VACUUM")
+    
     conn.close()
-    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료.")
+    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료 (1년 초과 이력 정리 및 DB 압축 완료).")
 
 if __name__ == "__main__":
     update_database()
