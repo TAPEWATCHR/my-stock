@@ -2,10 +2,12 @@ streamlit
 pandas
 numpy
 altair
-finance-datareader
+yfinance>=0.2.37
+finance-datareader==0.9.50
 opendartreader==0.2.1
 requests
 lxml
 html5lib
 plotly
 beautifulsoup4
+st-gsheets-connection
