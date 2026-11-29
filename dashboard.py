@@ -5,9 +5,9 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
+import altair as alt
 from datetime import datetime, timedelta
 from deep_translator import GoogleTranslator
-from streamlit_gsheets import GSheetsConnection
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
 DB_NAME = "ibd_system.db"
@@ -24,6 +24,19 @@ def get_data():
     conn = sqlite3.connect(DB_NAME)
     try:
         df = pd.read_sql("SELECT * FROM repo_results", conn)
+        try:
+            profiles = pd.read_sql("SELECT symbol, description FROM company_profiles", conn)
+            df = pd.merge(df, profiles, on="symbol", how="left")
+        except:
+            df["description"] = ""
+            
+        try:
+            snapshot = pd.read_sql("SELECT symbol, company_name FROM security_snapshot", conn)
+            df = pd.merge(df, snapshot, on="symbol", how="left")
+            df["name"] = df["company_name"].fillna(df["symbol"])
+        except:
+            df["name"] = df["symbol"]
+
         if "smr_grade" in df.columns:
             df["smr_grade"] = df["smr_grade"].astype(str)
         if "ad_grade" in df.columns:
@@ -70,7 +83,7 @@ def translate_text(text):
             text = text[:4000]
         return GoogleTranslator(source='en', target='ko').translate(text)
     except Exception:
-        return None
+        return text
 
 def format_adv(val):
     try:
@@ -87,10 +100,10 @@ def format_adv(val):
 
 def grade_filter_ui(label, session_key, default=None):
     if default is None:
-        default = ["A", "B", "C"]
+        default = ["A", "B", "C", "D", "E"]
     if session_key not in st.session_state:
         st.session_state[session_key] = list(default)
-    st.caption(label)
+    st.markdown(f"**{label}**")
     cols = st.columns(len(GRADES) + 1)
     for i, g in enumerate(GRADES):
         with cols[i]:
@@ -132,7 +145,6 @@ def sector_filter_ui(all_sectors):
     return st.session_state.sector_sel
 
 def render_tradingview_chart(ticker):
-    """TradingView 위젯 차트 렌더링"""
     tv_symbol = ticker.replace('-', '.')
     widget_html = f"""
     <div class="tradingview-widget-container" style="height:500px;width:100%">
@@ -195,8 +207,6 @@ def run_dashboard():
         return
 
     all_sectors = sorted(df["industry"].dropna().unique().tolist()) if "industry" in df.columns else []
-
-    # 시장 수급 상태 데이터 로드
     df_market = get_market_distribution_data()
 
     with st.sidebar:
@@ -221,12 +231,17 @@ def run_dashboard():
         st.markdown("---")
         is_mobile = st.toggle("📱 모바일 화면 최적화", value=False)
         st.header("필터링 기준 설정")
-        min_p = st.number_input("최소 주가 ($)", value=5.0)
-        min_adv_m = st.number_input("최소 거래대금 ($M)", value=1.0)
+        
+        # 👉 요구사항 1 반영: 최소 주가 $10, 평균 거래대금 $1,000,000 (1M) 세팅
+        min_p = st.number_input("최소 주가 ($)", value=10.0)
+        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=1000000.0, step=500000.0, format="%.0f")
+        
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
         ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 70)
         sector_sel = sector_filter_ui(all_sectors)
-        smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C"])
+        
+        # 👉 요구사항 3 반영: 깨짐 없는 A~E 등급 토글 UI
+        smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C", "D", "E"])
         ad_sel = grade_filter_ui("AD 수급 등급", "ad_sel", default=["A", "B", "C", "D", "E"])
 
         st.markdown("---")
@@ -237,7 +252,7 @@ def run_dashboard():
     mask = (
         (df["price"] >= min_p)
         & (df["rs_score"] >= rs_m)
-        & (df["adv_50"] >= min_adv_m * 1000000)
+        & (df["adv_50"] >= min_adv)
         & (df["industry_rs_score"] >= ind_rs_m)
         & (df["smr_grade"].isin(smr_sel))
         & (df["ad_grade"].isin(ad_sel))
@@ -249,13 +264,14 @@ def run_dashboard():
     display_df["adv_50"] = display_df["adv_50"].apply(format_adv)
     display_df = display_df[
         [
-            "symbol", "price", "rs_score", "industry_rs_score",
+            "symbol", "name", "price", "rs_score", "industry_rs_score",
             "smr_grade", "ad_grade", "adv_50", "industry",
         ]
     ]
     display_df.rename(
         columns={
             "symbol": "종목코드",
+            "name": "종목명",
             "price": "현재가",
             "adv_50": "50일평균대금",
             "rs_score": "가중RS",
@@ -295,13 +311,74 @@ def run_dashboard():
     with detail_container:
         if selected_ticker:
             t_info = f_df[f_df["symbol"] == selected_ticker].iloc[0]
-            st.markdown(f"### 📌 {selected_ticker} 상세 분석")
+            st.markdown(f"### 📌 {selected_ticker} ({t_info.get('name', '')}) 상세 분석")
             
-            t_chart, t_biz = st.tabs(["📊 차트 분석", "📋 기업 개요 및 재무"])
+            # 👉 요구사항 2 반영: 5대 핵심 분석 탭 구성
+            t_chart, t_hist, t_fin, t_canslim, t_biz = st.tabs([
+                "📊 트레이딩뷰 차트", 
+                "📈 RS & 산업군RS 이력", 
+                "📋 재무 정보", 
+                "☑️ 캔슬림 체크리스트", 
+                "🏢 기업 개요"
+            ])
             
             with t_chart:
                 render_tradingview_chart(selected_ticker)
                 
+            with t_hist:
+                st.subheader("상대강도(RS) 및 산업군 RS 이력 추이")
+                hist_df = get_rs_history(selected_ticker)
+                if not hist_df.empty:
+                    chart = alt.Chart(hist_df).mark_line(point=True).encode(
+                        x='date:T',
+                        y=alt.Y('rs_score:Q', title='RS Score'),
+                        color=alt.value('#29b6f6'),
+                        tooltip=['date', 'rs_score', 'industry_rs_score']
+                    ).properties(height=300)
+                    st.altair_chart(chart, use_container_width=True)
+                else:
+                    st.info("저장된 RS 이력 데이터가 없습니다.")
+
+            with t_fin:
+                is_ann, bs_ann, is_qtr, info = get_fin_data(selected_ticker)
+                st.markdown("#### 최근 연간 실적 (Income Statement)")
+                if is_ann and isinstance(is_ann, list):
+                    df_is_ann = pd.DataFrame(is_ann)
+                    display_cols = [c for c in ['date', 'revenue', 'netIncome', 'eps'] if c in df_is_ann.columns]
+                    st.dataframe(df_is_ann[display_cols].head(5), use_container_width=True)
+                else:
+                    st.info("연간 재무 데이터를 불러올 수 없습니다.")
+
+                st.markdown("#### 최근 분기 실적 (Quarterly Income)")
+                if is_qtr and isinstance(is_qtr, list):
+                    df_is_qtr = pd.DataFrame(is_qtr)
+                    display_q_cols = [c for c in ['date', 'revenue', 'netIncome', 'eps'] if c in df_is_qtr.columns]
+                    st.dataframe(df_is_qtr[display_q_cols].head(6), use_container_width=True)
+                else:
+                    st.info("분기 재무 데이터를 불러올 수 없습니다.")
+
+            with t_canslim:
+                st.markdown("### 🏆 CANSLIM 핵심 체크리스트")
+                rs_val = t_info['rs_score']
+                ad_val = t_info['ad_grade']
+                smr_val = t_info['smr_grade']
+                
+                c_check = "✅ 통과" if smr_val in ['A', 'B'] else "⚠️ 보통/미흡"
+                n_check = "✅ 통과" if rs_val >= 80 else "⚠️ 보통"
+                s_check = "✅ 통과" if ad_val in ['A', 'B'] else "⚠️ 보통/미흡"
+                l_check = "✅ 주도주 (RS 80+)" if rs_val >= 80 else "⚠️ 추세 관망"
+                i_check = "✅ 양호 (기관 수급 유입)" if ad_val in ['A', 'B'] else "⚠️ 확인 필요"
+                
+                st.markdown(f"""
+                - **C (Current Earnings - 분기 실적 및 SMR):** {c_check} (현재 SMR 등급: **{smr_val}**)
+                - **A (Annual Earnings - 연간 성장):** FMP 재무 연동 데이터 참고
+                - **N (New New New - 신고가 및 주도주 모멘텀):** {n_check} (현재 가중 RS: **{rs_val}**)
+                - **S (Supply & Demand - 수급 및 거래대금):** {s_check} (AD 수급 등급: **{ad_val}**)
+                - **L (Leader vs Laggard - 주도주 여부):** {l_check}
+                - **I (Institutional Sponsorship - 기관 매집):** {i_check}
+                - **M (Market Direction - 시장 방향성):** 사이드바의 오닐 IBD 시장 수급 판정 참고
+                """)
+
             with t_biz:
                 is_ann, bs_ann, is_qtr, info = get_fin_data(selected_ticker)
                 if info and isinstance(info, dict):
