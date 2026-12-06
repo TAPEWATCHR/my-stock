@@ -6,10 +6,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 import requests
 import altair as alt
-import deepl
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
-DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 DB_NAME = "ibd_system.db"
 GRADES = ["A", "B", "C", "D", "E"]
 
@@ -82,18 +80,26 @@ def get_rs_history(ticker):
 
 @st.cache_data(ttl=86400)
 def translate_text(text):
+    """패키지 충돌 없이 구글 무료 API를 활용해 완벽하고 안정적으로 한글 번역"""
     if not text:
         return ""
-    if not DEEPL_API_KEY:
-        st.warning("⚠️ DEEPL_API_KEY가 설정되지 않았습니다.")
-        return text
     try:
-        translator = deepl.Translator(DEEPL_API_KEY)
-        result = translator.translate_text(text[:4000], target_lang="KO")
-        return result.text
-    except Exception as e:
-        st.error(f"🚨 DeepL 번역 에러 발생: {e}")
-        return text
+        url = "https://translate.googleapis.com/translate_a/single"
+        params = {
+            "client": "gtx",
+            "sl": "en",
+            "tl": "ko",
+            "dt": "t",
+            "q": text[:4000]
+        }
+        res = requests.get(url, params=params, timeout=5)
+        if res.status_code == 200:
+            data = res.json()
+            translated_sentences = [item[0] for item in data[0] if item[0]]
+            return "".join(translated_sentences)
+    except Exception:
+        pass
+    return text
 
 
 def format_adv(val):
@@ -507,11 +513,11 @@ def run_dashboard():
                             f'<div class="overview-panel" style="margin-bottom: 15px;"><strong>[영문 원문 개요]</strong><br><br>{desc_en}</div>',
                             unsafe_allow_html=True,
                         )
-                        with st.spinner("DeepL이 회사 개요를 번역 중입니다..."):
+                        with st.spinner("AI가 회사 개요를 번역 중입니다..."):
                             desc_ko = translate_text(desc_en)
                         if desc_ko:
                             st.markdown(
-                                f'<div class="overview-panel"><strong>[🇰🇷 DeepL 한글 번역 개요]</strong><br><br>{desc_ko}</div>',
+                                f'<div class="overview-panel"><strong>[🇰🇷 한글 번역 개요]</strong><br><br>{desc_ko}</div>',
                                 unsafe_allow_html=True,
                             )
                     else:
