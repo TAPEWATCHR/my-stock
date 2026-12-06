@@ -290,7 +290,7 @@ def run_dashboard():
         st.header("필터링 기준 설정")
 
         min_p = st.number_input("최소 주가 ($)", value=10.0)
-        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=500000.0, format="%.0f")
+        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=500000.0, format="%,.0f")
 
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
         ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 80)
