@@ -6,8 +6,10 @@ import streamlit as st
 import streamlit.components.v1 as components
 import requests
 import altair as alt
+import deepl
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
+DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 DB_NAME = "ibd_system.db"
 GRADES = ["A", "B", "C", "D", "E"]
 
@@ -76,6 +78,21 @@ def get_rs_history(ticker):
     finally:
         conn.close()
     return hist
+
+
+@st.cache_data(ttl=86400)
+def translate_text(text):
+    """DeepL API를 활용한 고품질 번역 함수"""
+    if not text:
+        return ""
+    if not DEEPL_API_KEY:
+        return text
+    try:
+        translator = deepl.Translator(DEEPL_API_KEY)
+        result = translator.translate_text(text[:4000], target_lang="KO")
+        return result.text
+    except Exception:
+        return text
 
 
 def format_adv(val):
@@ -245,8 +262,6 @@ def format_financial_table(raw_list, shift_periods=1):
 
 def run_dashboard():
     st.set_page_config(layout="wide", page_title="미국 주도주 수급 종합 터미널 (IBD)")
-    
-    # 👉 상단 글씨 잘림 현상 방지를 위한 패딩 및 헤더 여백 CSS 보완
     st.markdown(
         """
         <style>
@@ -291,15 +306,10 @@ def run_dashboard():
         st.header("필터링 기준 설정")
 
         min_p = st.number_input("최소 주가 ($)", value=10.0, format="%.2f")
-        
-        # 👉 기본 거래대금 10,000,000불 (천만불) 세팅
         min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=1000000.0, format="%.0f")
 
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
-        
-        # 👉 기본 세부 섹터 RS 80 세팅
         ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 80)
-        
         sector_sel = sector_filter_ui(all_sectors)
 
         smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C", "D", "E"])
@@ -493,9 +503,16 @@ def run_dashboard():
                     )
                     if desc_en:
                         st.markdown(
-                            f'<div class="overview-panel"><strong>[기업 개요 (영문 원문)]</strong><br><br>{desc_en}</div>',
+                            f'<div class="overview-panel" style="margin-bottom: 15px;"><strong>[영문 원문 개요]</strong><br><br>{desc_en}</div>',
                             unsafe_allow_html=True,
                         )
+                        with st.spinner("DeepL이 회사 개요를 번역 중입니다..."):
+                            desc_ko = translate_text(desc_en)
+                        if desc_ko:
+                            st.markdown(
+                                f'<div class="overview-panel"><strong>[🇰🇷 DeepL 한글 번역 개요]</strong><br><br>{desc_ko}</div>',
+                                unsafe_allow_html=True,
+                            )
                     else:
                         st.info("해당 기업의 개요 정보가 제공되지 않습니다.")
                 else:
