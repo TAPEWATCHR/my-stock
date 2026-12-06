@@ -93,7 +93,7 @@ def format_adv(val):
 
 
 def grade_filter_ui(label, session_key, default=None):
-    """사이드바 폭에 맞춰 등급 버튼을 2열(또는 보기 편한 구조)로 배치하여 글자 잘림 방지"""
+    """사이드바 폭에 맞춰 등급 버튼을 2열 구조로 배치하여 글자 잘림 방지"""
     if default is None:
         default = ["A", "B", "C", "D", "E"]
     if session_key not in st.session_state:
@@ -101,7 +101,6 @@ def grade_filter_ui(label, session_key, default=None):
         
     st.markdown(f"**{label}**")
     
-    # 3개씩 끊어서 배치하거나 2열로 배치하여 사이드바 공간 확보
     top_row = GRADES[:3] # A, B, C
     bottom_row = GRADES[3:] # D, E
     
@@ -212,6 +211,7 @@ def get_fin_data(ticker):
 
 
 def format_financial_table(raw_list, shift_periods=1):
+    """FMP 손익계산서 데이터를 천미불($K) 단위 및 요청하신 순서로 가공"""
     if not raw_list or not isinstance(raw_list, list):
         return pd.DataFrame()
 
@@ -221,11 +221,13 @@ def format_financial_table(raw_list, shift_periods=1):
             df_fin[col] = 0.0
         df_fin[col] = pd.to_numeric(df_fin[col], errors="coerce").fillna(0.0)
 
+    # 천미불($1,000) 단위 환산
     df_fin["매출액($K)"] = df_fin["revenue"] / 1000.0
     df_fin["영업이익($K)"] = df_fin["operatingIncome"] / 1000.0
     df_fin["순이익($K)"] = df_fin["netIncome"] / 1000.0
     df_fin["EPS($)"] = df_fin["eps"]
 
+    # YoY 성장률 계산
     prev_rev = df_fin["revenue"].shift(-shift_periods)
     prev_op = df_fin["operatingIncome"].shift(-shift_periods)
 
@@ -233,14 +235,16 @@ def format_financial_table(raw_list, shift_periods=1):
     df_fin["영업이익성장률(%)"] = ((df_fin["operatingIncome"] - prev_op) / prev_op.abs()) * 100
 
     df_fin.rename(columns={"date": "기준일"}, inplace=True)
+    
+    # 👉 요청하신 순서: 기준일, 매출액, 매출액성장률, 영업이익, 영업이익성장률, 순이익, EPS
     cols = [
-        "기준일",
-        "매출액($K)",
-        "매출액성장률(%)",
-        "영업이익($K)",
-        "영업이익성장률(%)",
-        "순이익($K)",
-        "EPS($)",
+        "기준일", 
+        "매출액($K)", 
+        "매출액성장률(%)", 
+        "영업이익($K)", 
+        "영업이익성장률(%)", 
+        "순이익($K)", 
+        "EPS($)"
     ]
     return df_fin[[c for c in cols if c in df_fin.columns]]
 
@@ -289,14 +293,13 @@ def run_dashboard():
         is_mobile = st.toggle("📱 모바일 화면 최적화", value=False)
         st.header("필터링 기준 설정")
 
-        min_p = st.number_input("최소 주가 ($)", value=10.0)
-        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=500000.0, format="%.0f")
+        min_p = st.number_input("최소 주가 ($)", value=10.0, format="%.2f")
+        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=1000000.0, step=500000.0, format="%.0f")
 
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
-        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 80)
+        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 70)
         sector_sel = sector_filter_ui(all_sectors)
 
-        # 👉 2줄(위: A,B,C / 아래: D,E,전체) 구조로 개편되어 글자 잘림이 해결됩니다.
         smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C", "D", "E"])
         ad_sel = grade_filter_ui("AD 수급 등급", "ad_sel", default=["A", "B", "C", "D", "E"])
 
