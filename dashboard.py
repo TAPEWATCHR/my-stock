@@ -192,7 +192,7 @@ def get_fin_data(ticker):
 
 
 def format_financial_table(raw_list, shift_periods=1):
-    """FMP 손익계산서 데이터를 천미불($K) 및 전년 동기 대비 성장률로 가공"""
+    """FMP 손익계산서 데이터를 천미불($K) 단위 및 요청하신 순서로 가공"""
     if not raw_list or not isinstance(raw_list, list):
         return pd.DataFrame()
 
@@ -202,21 +202,31 @@ def format_financial_table(raw_list, shift_periods=1):
             df_fin[col] = 0.0
         df_fin[col] = pd.to_numeric(df_fin[col], errors="coerce").fillna(0.0)
 
-    # 천미불($1,000) 단위 환산 (EPS 제외)
+    # 천미불($1,000) 단위 환산
     df_fin["매출액($K)"] = df_fin["revenue"] / 1000.0
     df_fin["영업이익($K)"] = df_fin["operatingIncome"] / 1000.0
     df_fin["순이익($K)"] = df_fin["netIncome"] / 1000.0
     df_fin["EPS($)"] = df_fin["eps"]
 
-    # 전년 동기 대비(YoY) 성장률 계산 (최신 데이터가 상단인 내림차순 기준 shift(-shift_periods))
+    # YoY 성장률 계산
     prev_rev = df_fin["revenue"].shift(-shift_periods)
     prev_op = df_fin["operatingIncome"].shift(-shift_periods)
 
-    df_fin["매출액 YoY(%)"] = ((df_fin["revenue"] - prev_rev) / prev_rev.abs()) * 100
-    df_fin["영업이익 YoY(%)"] = ((df_fin["operatingIncome"] - prev_op) / prev_op.abs()) * 100
+    df_fin["매출액성장률(%)"] = ((df_fin["revenue"] - prev_rev) / prev_rev.abs()) * 100
+    df_fin["영업이익성장률(%)"] = ((df_fin["operatingIncome"] - prev_op) / prev_op.abs()) * 100
 
     df_fin.rename(columns={"date": "기준일"}, inplace=True)
-    cols = ["기준일", "매출액($K)", "영업이익($K)", "순이익($K)", "EPS($)", "매출액 YoY(%)", "영업이익 YoY(%)"]
+    
+    # 👉 요청하신 순서 적용: 기준일, 매출액, 매출액성장률, 영업이익, 영업이익성장률, 순이익, EPS
+    cols = [
+        "기준일", 
+        "매출액($K)", 
+        "매출액성장률(%)", 
+        "영업이익($K)", 
+        "영업이익성장률(%)", 
+        "순이익($K)", 
+        "EPS($)"
+    ]
     return df_fin[[c for c in cols if c in df_fin.columns]]
 
 
@@ -265,10 +275,10 @@ def run_dashboard():
         st.header("필터링 기준 설정")
 
         min_p = st.number_input("최소 주가 ($)", value=10.0)
-        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=1000000.0, step=500000.0, format="%.0f")
+        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=500000.0, format="%.0f")
 
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
-        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 70)
+        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 80)
         sector_sel = sector_filter_ui(all_sectors)
 
         smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C", "D", "E"])
@@ -395,14 +405,14 @@ def run_dashboard():
                     st.info("저장된 RS 이력 데이터가 없습니다.")
 
             with t_fin:
-                is_ann, bs_ann, is_qtr, info = get_fin_data(selected_ticker)
+                is_ann, _, is_qtr, _ = get_fin_data(selected_ticker)
                 fmt_dict = {
                     "매출액($K)": "{:,.0f}",
+                    "매출액성장률(%)": "{:+.1f}%",
                     "영업이익($K)": "{:,.0f}",
+                    "영업이익성장률(%)": "{:+.1f}%",
                     "순이익($K)": "{:,.0f}",
                     "EPS($)": "${:.2f}",
-                    "매출액 YoY(%)": "{:+.1f}%",
-                    "영업이익 YoY(%)": "{:+.1f}%",
                 }
 
                 st.markdown("#### 최근 연간 실적 (단위: 천미불 $1K)")
