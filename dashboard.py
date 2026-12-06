@@ -290,10 +290,10 @@ def run_dashboard():
         st.header("필터링 기준 설정")
 
         min_p = st.number_input("최소 주가 ($)", value=10.0)
-        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=1000000.0, step=500000.0, format="%.0f")
+        min_adv = st.number_input("최소 50일 평균 거래대금 ($)", value=10000000.0, step=500000.0, format="%.0f")
 
         rs_m = st.slider("최소 가중 RS 점수", 1, 99, 80)
-        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 70)
+        ind_rs_m = st.slider("최소 세부 섹터 RS 점수", 1, 99, 80)
         sector_sel = sector_filter_ui(all_sectors)
 
         # 👉 2줄(위: A,B,C / 아래: D,E,전체) 구조로 개편되어 글자 잘림이 해결됩니다.
