@@ -82,16 +82,17 @@ def get_rs_history(ticker):
 
 @st.cache_data(ttl=86400)
 def translate_text(text):
-    """DeepL API를 활용한 고품질 번역 함수"""
     if not text:
         return ""
     if not DEEPL_API_KEY:
+        st.warning("⚠️ DEEPL_API_KEY가 설정되지 않았습니다.")
         return text
     try:
         translator = deepl.Translator(DEEPL_API_KEY)
         result = translator.translate_text(text[:4000], target_lang="KO")
         return result.text
-    except Exception:
+    except Exception as e:
+        st.error(f"🚨 DeepL 번역 에러 발생: {e}")
         return text
 
 
