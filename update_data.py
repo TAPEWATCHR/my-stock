@@ -32,6 +32,7 @@ RS_WEIGHTS = {
     189: 0.2,
     252: 0.2,
 }
+SMR_COLS = ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe"]
 
 
 def init_db():
@@ -111,6 +112,41 @@ def init_db():
         conn.commit()
     finally:
         conn.close()
+
+
+def backfill_smr_cache_validity(conn: sqlite3.Connection):
+    """기존 smr_cache 행의 smr_valid를 실제 4대 지표 유효성 기준으로 재판정."""
+    smr_db = pd.read_sql("SELECT * FROM smr_cache", conn)
+    if smr_db.empty:
+        return smr_db
+
+    for col in SMR_COLS:
+        if col not in smr_db.columns:
+            smr_db[col] = np.nan
+        smr_db[col] = pd.to_numeric(smr_db[col], errors="coerce")
+
+    finite_mask = np.isfinite(smr_db[SMR_COLS].to_numpy(dtype=float)).all(axis=1)
+    computed_valid = finite_mask.astype(int)
+
+    if "smr_valid" not in smr_db.columns:
+        smr_db["smr_valid"] = computed_valid
+    else:
+        old_valid = pd.to_numeric(smr_db["smr_valid"], errors="coerce").fillna(-1).astype(int)
+        mismatch_idx = smr_db.index[old_valid != computed_valid].tolist()
+        if mismatch_idx:
+            print(f"💡 smr_cache 유효성 백필: {len(mismatch_idx)}개 행의 smr_valid를 재판정합니다.")
+            updates = [
+                (int(computed_valid[i]), str(smr_db.loc[i, "symbol"]))
+                for i in mismatch_idx
+            ]
+            conn.executemany(
+                "UPDATE smr_cache SET smr_valid = ? WHERE symbol = ?",
+                updates,
+            )
+            conn.commit()
+            smr_db["smr_valid"] = computed_valid
+
+    return smr_db
 
 
 def upsert_market_index_daily(df: pd.DataFrame):
@@ -314,12 +350,12 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
                 avg_eq = (eq_end_f + eq_beg_f) / 2.0
                 roe = sum(float(x) for x in ni_4) / avg_eq
 
-    smr_valid = int(not any(np.isnan(v) for v in [sales_growth, pre_tax_margin, after_tax_margin, roe]))
+    vals = [sales_growth, pre_tax_margin, after_tax_margin, roe]
+    smr_valid = int(np.isfinite(np.array(vals, dtype=float)).all())
     return sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid, period_end_date
 
 
 def verify_database(diagnostics: dict):
-    """DB 적재 상태와 대시보드 '0건' 유발 요인을 점검해 콘솔 및 JSON으로 출력."""
     conn = sqlite3.connect(DB_PATH)
     try:
         cur = conn.cursor()
@@ -341,10 +377,7 @@ def verify_database(diagnostics: dict):
         }
 
         for t in ["repo_results", "security_snapshot", "smr_cache", "rs_history", "market_index_daily"]:
-            if t in tables:
-                report["table_counts"][t] = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            else:
-                report["table_counts"][t] = -1
+            report["table_counts"][t] = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] if t in tables else -1
 
         if "repo_results" in tables and report["table_counts"]["repo_results"] > 0:
             repo_df = pd.read_sql("SELECT * FROM repo_results", conn)
@@ -568,20 +601,25 @@ def update_database():
                 labels=["E", "D", "C", "B", "A"],
             ).astype(str)
 
-        print("🚀 2단계: FMP API 기반 SMR(재무) 수집, 정렬 검증 및 STALE 관리 중...")
+        print("🚀 2단계: FMP API 기반 SMR(재무) 캐시 백필·정렬 검증 및 STALE 관리 중...")
 
-        smr_db = pd.read_sql("SELECT * FROM smr_cache", conn)
+        smr_db = backfill_smr_cache_validity(conn)
         if not smr_db.empty:
+            smr_db = smr_db.drop_duplicates(subset=["symbol"]).copy()
             smr_db["last_updated_dt"] = pd.to_datetime(smr_db["last_updated"], errors="coerce")
-            df = pd.merge(df, smr_db, on="symbol", how="left")
+            keep_cols = ["symbol", *SMR_COLS, "smr_valid", "period_end_date", "last_updated", "last_updated_dt"]
+            keep_cols = [c for c in keep_cols if c in smr_db.columns]
+            df = pd.merge(df, smr_db[keep_cols], on="symbol", how="left")
         else:
-            for col in ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe", "smr_valid", "last_updated", "last_updated_dt"]:
+            for col in [*SMR_COLS, "smr_valid", "period_end_date", "last_updated", "last_updated_dt"]:
                 df[col] = np.nan
 
         now_dt = datetime.now()
         cache_cutoff = now_dt - timedelta(days=SMR_CACHE_MAX_AGE_DAYS)
         needs_smr_update = df[
-            (df["last_updated_dt"].isna()) | (df["last_updated_dt"] < cache_cutoff)
+            (df["last_updated_dt"].isna())
+            | (df["last_updated_dt"] < cache_cutoff)
+            | (df[SMR_COLS].isna().any(axis=1))
         ]["symbol"].tolist()
         diagnostics["smr_targets"] = len(needs_smr_update)
 
@@ -620,8 +658,8 @@ def update_database():
                     )
 
                     mask = df["symbol"] == ticker
-                    df.loc[mask, ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe", "smr_valid", "last_updated_dt"]] = [
-                        sg, ptm, atm, roe, smr_valid, pd.to_datetime(now_str)
+                    df.loc[mask, [*SMR_COLS, "smr_valid", "period_end_date", "last_updated_dt"]] = [
+                        sg, ptm, atm, roe, smr_valid, period_end, pd.to_datetime(now_str)
                     ]
                 except Exception:
                     failed_smr += 1
@@ -641,11 +679,10 @@ def update_database():
         )
 
         df["smr_grade"] = "N/A"
-        smr_cols = ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe"]
         smr_mask = (
             (df["smr_status"] == "FRESH")
-            & df["smr_valid"].fillna(0).eq(1)
-            & df[smr_cols].notna().all(axis=1)
+            & pd.to_numeric(df["smr_valid"], errors="coerce").fillna(0).eq(1)
+            & df[SMR_COLS].notna().all(axis=1)
         )
 
         if smr_mask.sum() >= 5:
@@ -750,7 +787,8 @@ def update_database():
         print(
             f"✅ 완료! 기준일={as_of_date}, 전체={len(final_df)}, "
             f"기준일일치={int(final_df['date_ok'].sum())}, SMR_FRESH={int((final_df['smr_status']=='FRESH').sum())}, "
-            f"SMR_STALE={int((final_df['smr_status']=='STALE').sum())}, FMP실패={failed_smr}"
+            f"SMR_STALE={int((final_df['smr_status']=='STALE').sum())}, "
+            f"SMR_GRADED={int(final_df['smr_grade'].isin(['A','B','C','D','E']).sum())}, FMP실패={failed_smr}"
         )
     finally:
         conn.close()
