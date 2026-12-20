@@ -161,6 +161,8 @@ def update_database():
     base_df = base_df.drop(columns=['industry']).merge(master_profiles, on='symbol', how='left')
     base_df['industry'] = base_df['industry'].fillna('Unknown')
 
+    industry_map = dict(zip(base_df['symbol'], base_df['industry']))
+    name_map = dict(zip(base_df['symbol'], base_df['name']))
     tickers = base_df['symbol'].tolist()
     all_results = []
     snapshot_rows = []
@@ -219,10 +221,10 @@ def update_database():
                 else:
                     ad_raw = 0.0
 
-                industry = base_df.loc[base_df['symbol'] == ticker, 'industry'].values[0]
+                industry = industry_map.get(ticker, 'Unknown')
 
                 all_results.append({'symbol': ticker, 'price': c_0, 'rs_raw': rs_raw, 'industry': industry, 'adv_50': adv_50, 'ad_raw': ad_raw})
-                snapshot_rows.append({'date': datetime.now().strftime('%Y-%m-%d'), 'symbol': ticker, 'company_name': base_df.loc[base_df['symbol'] == ticker, 'name'].values[0], 'industry': industry, 'price': c_0, 'volume': float(v.iloc[-1]), 'adv_50': adv_50})
+                snapshot_rows.append({'date': datetime.now().strftime('%Y-%m-%d'), 'symbol': ticker, 'company_name': name_map.get(ticker, ticker), 'industry': industry, 'price': c_0, 'volume': float(v.iloc[-1]), 'adv_50': adv_50})
             except: continue
         
         if i % 500 == 0 and i > 0: print(f" > {i}개 완료...")
@@ -278,13 +280,15 @@ def update_database():
                             (symbol, sales_growth, pre_tax_margin, after_tax_margin, roe, last_updated) 
                             VALUES (?, ?, ?, ?, ?, ?)
                         """, (ticker, sales_growth, pre_tax_margin, after_tax_margin, roe, datetime.now().strftime('%Y-%m-%d')))
-                        conn.commit()
                         
                         df.loc[df['symbol'] == ticker, ['sales_growth', 'pre_tax_margin', 'after_tax_margin', 'roe']] = [sales_growth, pre_tax_margin, after_tax_margin, roe]
             except: pass
             
-            time.sleep(0.4) 
-            if idx % 100 == 0 and idx > 0: print(f"    ... {idx}개 재무 데이터 완료")
+            if (idx + 1) % 100 == 0:
+                conn.commit()
+                print(f"    ... {idx + 1}개 재무 데이터 완료")
+            time.sleep(0.4)
+        conn.commit()
             
     for col in ['sales_growth', 'pre_tax_margin', 'after_tax_margin', 'roe']:
         df[col] = df[col].fillna(0)
@@ -304,21 +308,36 @@ def update_database():
     save_cols = ['symbol', 'price', 'rs_score', 'smr_grade', 'ad_grade', 'industry_rs_score', 'industry', 'adv_50']
     final_df[save_cols].to_sql('repo_results', conn, if_exists='replace', index=False)
 
+    today_str = datetime.now().strftime('%Y-%m-%d')
     rs_history_df = final_df[['symbol', 'rs_score', 'industry_rs_score']].copy()
-    rs_history_df['date'] = datetime.now().strftime('%Y-%m-%d')
+    rs_history_df['date'] = today_str
+
+    # 1. 당일 기존 데이터 삭제 후 적재 (동일 날짜 중복 append 방지)
+    conn.execute("DELETE FROM rs_history WHERE date = ?", (today_str,))
     rs_history_df[['symbol', 'date', 'rs_score', 'industry_rs_score']].to_sql('rs_history', conn, if_exists='append', index=False)
 
     if snapshot_rows:
         snapshot_df = pd.DataFrame(snapshot_rows).merge(final_df[['symbol', 'ad_grade', 'smr_grade', 'rs_score', 'industry_rs_score']], on='symbol', how='left')
         snapshot_df.to_sql('security_snapshot', conn, if_exists='replace', index=False)
-    
-    # 💡 [DB 용량 관리 추가] 1년(365일) 지난 rs_history 데이터 삭제 후 물리적 파일 크기 압축 (100MB 초과 방지)
-    conn.execute("DELETE FROM rs_history WHERE date < date('now', '-365 days')")
+
+    # 2. 기존에 누적된 중복 (symbol, date) 정리 (최신 rowid 1개만 유지)
+    conn.execute("""
+        DELETE FROM rs_history
+        WHERE rowid NOT IN (
+            SELECT MAX(rowid)
+            FROM rs_history
+            GROUP BY symbol, date
+        )
+    """)
+
+    # 3. 6개월(180일) 초과 rs_history 삭제 및 물리적 압축(VACUUM)
+    conn.execute("DELETE FROM rs_history WHERE date < date('now', '-180 days')")
     conn.commit()
+
+    conn.isolation_level = None
     conn.execute("VACUUM")
-    
     conn.close()
-    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료 (1년 초과 이력 정리 및 DB 압축 완료).")
+    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료 (중복 제거, 6개월 초과 이력 정리 및 DB 압축 완료).")
 
 if __name__ == "__main__":
     update_database()
