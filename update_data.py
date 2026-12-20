@@ -17,40 +17,74 @@ if not FMP_API_KEY:
 else:
     print(f"🔑 사용 중인 API 키: {FMP_API_KEY[:4]}... (정상 로드됨)")
 
+EPS = 1e-5
+MIN_INDUSTRY_STOCKS = 5
+RS_WEIGHTS = {
+    63: 0.4,
+    126: 0.2,
+    189: 0.2,
+    252: 0.2,
+}
+
+
 def init_db():
-    conn = sqlite3.connect('ibd_system.db')
+    conn = sqlite3.connect("ibd_system.db")
     cursor = conn.cursor()
-    
-    # SMR 캐시 테이블 스키마 변경 마이그레이션
+
+    # SMR 캐시 테이블 스키마 마이그레이션
     cursor.execute("PRAGMA table_info(smr_cache)")
     columns = [info[1] for info in cursor.fetchall()]
-    if 'sales_growth' not in columns and columns:
+    if "sales_growth" not in columns and columns:
         print("💡 SMR 알고리즘 업그레이드 감지. 기존 캐시를 초기화하고 새로운 스키마를 적용합니다.")
         conn.execute("DROP TABLE IF EXISTS smr_cache")
-        
-    conn.execute("CREATE TABLE IF NOT EXISTS company_profiles (symbol TEXT PRIMARY KEY, industry TEXT, description TEXT)")
-    conn.execute("""
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS company_profiles (symbol TEXT PRIMARY KEY, industry TEXT, description TEXT)"
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS smr_cache (
-            symbol TEXT PRIMARY KEY, 
-            sales_growth REAL, pre_tax_margin REAL, 
-            after_tax_margin REAL, roe REAL, 
+            symbol TEXT PRIMARY KEY,
+            sales_growth REAL,
+            pre_tax_margin REAL,
+            after_tax_margin REAL,
+            roe REAL,
+            smr_valid INTEGER DEFAULT 0,
             last_updated DATE
         )
-    """)
-    conn.execute("CREATE TABLE IF NOT EXISTS security_snapshot (date TEXT, symbol TEXT, company_name TEXT, industry TEXT, price REAL, volume REAL, adv_50 REAL, ad_grade TEXT, smr_grade TEXT, rs_score INTEGER, industry_rs_score INTEGER)")
-    
+        """
+    )
+    cursor.execute("PRAGMA table_info(smr_cache)")
+    smr_cols = [info[1] for info in cursor.fetchall()]
+    if "smr_valid" not in smr_cols:
+        conn.execute("ALTER TABLE smr_cache ADD COLUMN smr_valid INTEGER DEFAULT 0")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS security_snapshot (
+            date TEXT, symbol TEXT, company_name TEXT, industry TEXT,
+            price REAL, volume REAL, adv_50 REAL,
+            ad_grade TEXT, ad_positive INTEGER, smr_grade TEXT,
+            rs_score INTEGER, rs_eligible INTEGER, industry_rs_score INTEGER
+        )
+        """
+    )
+
     # rs_history 테이블 마이그레이션 및 생성
     cursor.execute("PRAGMA table_info(rs_history)")
     columns_rs = [info[1] for info in cursor.fetchall()]
     if columns_rs:
-        if 'industry_rs_score' not in columns_rs:
+        if "industry_rs_score" not in columns_rs:
             print("💡 rs_history 테이블 마이그레이션 (industry_rs_score 컬럼 추가)")
             conn.execute("ALTER TABLE rs_history ADD COLUMN industry_rs_score INTEGER DEFAULT 0")
     else:
-        conn.execute("CREATE TABLE IF NOT EXISTS rs_history (symbol TEXT, date TEXT, rs_score INTEGER, industry_rs_score INTEGER)")
-        
-    # 👉 듀얼 시장 지수(나스닥/S&P500) 매집/분산 데이터 저장 테이블
-    conn.execute("""
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rs_history (symbol TEXT, date TEXT, rs_score INTEGER, industry_rs_score INTEGER)"
+        )
+
+    # 듀얼 시장 지수(나스닥/S&P500) 매집/분산/스톨링 저장 테이블
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS market_index_daily (
             index_code TEXT,
             Date TEXT,
@@ -61,283 +95,478 @@ def init_db():
             PctChange REAL,
             IsAccumulation INTEGER,
             IsDistribution INTEGER,
+            IsStalling INTEGER,
             PRIMARY KEY (index_code, Date)
         )
-    """)
+        """
+    )
     conn.close()
 
+
 def calculate_market_distribution_days():
-    """📈 [미국 듀얼 시장 지수 분석] 나스닥('^IXIC') 및 S&P 500('^GSPC') 매집일/분산일 동시에 계산 후 DB 저장"""
+    """📈 [미국 듀얼 시장 지수 분석] 나스닥('^IXIC') 및 S&P 500('^GSPC') 매집일/분산일/스톨링 계산 후 DB 저장"""
     print(" 🚀 [0/4] 미국 듀얼 대표 지수(나스닥 '^IXIC' & S&P 500 '^GSPC') 매집일/분산일 분석 중...")
-    
+
     target_indices = {
-        'NASDAQ': '^IXIC',
-        'SP500': '^GSPC'
+        "NASDAQ": "^IXIC",
+        "SP500": "^GSPC",
     }
-    
+
     combined_dfs = []
-    
+
     for idx_name, ticker in target_indices.items():
         try:
             idx_df = yf.download(ticker, period="1y", interval="1d", progress=False)
             if idx_df.empty:
                 print(f" ⚠️ {idx_name}({ticker}) 지수 데이터를 불러오지 못했습니다.")
                 continue
-                
+
             if isinstance(idx_df.columns, pd.MultiIndex):
                 idx_df.columns = idx_df.columns.get_level_values(0)
-                
+
             idx_df = idx_df.reset_index()
-            idx_df = idx_df.dropna(subset=['Close', 'Volume'])
-            
-            idx_df['PrevClose'] = idx_df['Close'].shift(1)
-            idx_df['PrevVolume'] = idx_df['Volume'].shift(1)
-            idx_df['PctChange'] = idx_df['Close'].pct_change() * 100
-            
-            # 1. 매집일: 지수 상승 AND 거래량 증가
-            idx_df['IsAccumulation'] = ((idx_df['Close'] > idx_df['PrevClose']) & (idx_df['Volume'] > idx_df['PrevVolume'])).astype(int)
-            
-            # 2. 분산일: 지수 하락률 0.2% 이상 AND 거래량 증가
-            idx_df['IsDistribution'] = ((idx_df['PctChange'] <= -0.2) & (idx_df['Volume'] > idx_df['PrevVolume'])).astype(int)
-            
-            idx_df['index_code'] = idx_name
-            idx_df['Date'] = idx_df['Date'].dt.strftime('%Y-%m-%d')
-            
-            save_cols = ['index_code', 'Date', 'Close', 'Volume', 'PrevClose', 'PrevVolume', 'PctChange', 'IsAccumulation', 'IsDistribution']
+            idx_df = idx_df.dropna(subset=["Close", "Volume"])
+
+            idx_df["PrevClose"] = idx_df["Close"].shift(1)
+            idx_df["PrevVolume"] = idx_df["Volume"].shift(1)
+            idx_df["PctChange"] = idx_df["Close"].pct_change() * 100
+
+            # 대칭형 매집일 (>= +0.2% & 거래량 증가)
+            idx_df["IsAccumulation"] = (
+                (idx_df["PctChange"] >= 0.2) & (idx_df["Volume"] > idx_df["PrevVolume"])
+            ).astype(int)
+
+            # 분산일 (<= -0.2% & 거래량 증가)
+            idx_df["IsDistribution"] = (
+                (idx_df["PctChange"] <= -0.2) & (idx_df["Volume"] > idx_df["PrevVolume"])
+            ).astype(int)
+
+            # 스톨링 플래그: 장중 고가 대비 종가 밀림 + 거래량 증가 + 소폭 상승
+            if "High" in idx_df.columns and "Low" in idx_df.columns:
+                rng = (idx_df["High"] - idx_df["Low"]).replace(0, np.nan)
+                upper_wick_ratio = (idx_df["High"] - idx_df["Close"]) / rng
+                idx_df["IsStalling"] = (
+                    (idx_df["PctChange"] > 0)
+                    & (idx_df["PctChange"] < 0.5)
+                    & (idx_df["Volume"] > idx_df["PrevVolume"])
+                    & (upper_wick_ratio >= 0.5)
+                ).fillna(0).astype(int)
+            else:
+                idx_df["IsStalling"] = 0
+
+            idx_df["index_code"] = idx_name
+            idx_df["Date"] = pd.to_datetime(idx_df["Date"]).dt.strftime("%Y-%m-%d")
+
+            save_cols = [
+                "index_code", "Date", "Close", "Volume", "PrevClose", "PrevVolume",
+                "PctChange", "IsAccumulation", "IsDistribution", "IsStalling",
+            ]
             combined_dfs.append(idx_df[save_cols])
-            
+
         except Exception as e:
             print(f" ⚠️ {idx_name} 수급 분석 중 오류 발생: {e}")
-            
+
     if combined_dfs:
         final_idx_df = pd.concat(combined_dfs, ignore_index=True)
-        conn = sqlite3.connect('ibd_system.db')
-        final_idx_df.to_sql('market_index_daily', conn, if_exists='replace', index=False)
+        conn = sqlite3.connect("ibd_system.db")
+        final_idx_df.to_sql("market_index_daily", conn, if_exists="replace", index=False)
         conn.close()
-        print("    ✅ 미국 나스닥 및 S&P 500 시장 지수 매집일/분산일 DB 저장 완료")
+        print("    ✅ 미국 나스닥 및 S&P 500 시장 지수 매집일/분산일/스톨링 DB 저장 완료")
+
 
 def get_pure_exchange_stocks():
     try:
         stocks = []
-        for exch in ['NASDAQ', 'NYSE']:
-            url = f"https://financialmodelingprep.com/stable/company-screener?exchange={exch}&isEtf=false&isFund=false&isActivelyTrading=true&limit=10000&apikey={FMP_API_KEY}"
+        for exch in ["NASDAQ", "NYSE"]:
+            url = (
+                f"https://financialmodelingprep.com/stable/company-screener"
+                f"?exchange={exch}&isEtf=false&isFund=false&isActivelyTrading=true&limit=10000&apikey={FMP_API_KEY}"
+            )
             res = requests.get(url, timeout=15)
             res.raise_for_status()
             data = res.json()
             if data:
                 stocks.append(pd.DataFrame(data))
-        
-        if not stocks: return pd.DataFrame()
-            
+
+        if not stocks:
+            return pd.DataFrame()
+
         df = pd.concat(stocks, ignore_index=True)
-        df['symbol'] = df['symbol'].str.upper().str.replace('.', '-')
-        
-        name_col = 'companyName' if 'companyName' in df.columns else 'name'
-        ind_col = 'industry' if 'industry' in df.columns else 'sector'
-        
-        result_df = df[['symbol', name_col, ind_col]].rename(columns={name_col: 'name', ind_col: 'industry'})
-        result_df['industry'] = result_df['industry'].fillna('Unknown')
-        return result_df.copy()
-        
+        df["symbol"] = df["symbol"].astype(str).str.upper().str.replace(".", "-", regex=False)
+
+        name_col = "companyName" if "companyName" in df.columns else "name"
+        ind_col = "industry" if "industry" in df.columns else "sector"
+
+        result_df = df[["symbol", name_col, ind_col]].rename(
+            columns={name_col: "name", ind_col: "industry"}
+        )
+        result_df["industry"] = result_df["industry"].fillna("Unknown")
+        return result_df.drop_duplicates(subset=["symbol"]).copy()
+
     except Exception as e:
         print(f"🚨 FMP 스크리너 API 로드 실패: {e}")
         return pd.DataFrame()
 
+
+def compute_rs_raw(close_series: pd.Series):
+    """
+    기간 부족 시 대체 가격 복사 없이 유효 구간만 가중 평균.
+    기준일 오차(-64, -127, -190, -253) 보정.
+    정식 RS는 최소 253거래일 확보 시 유효(rs_eligible=1).
+    """
+    n = len(close_series)
+    if n < 64:
+        return np.nan, 0
+
+    c_0 = float(close_series.iloc[-1])
+    if c_0 <= 0:
+        return np.nan, 0
+
+    weighted_sum = 0.0
+    weight_sum = 0.0
+
+    for lookback, weight in RS_WEIGHTS.items():
+        idx = -(lookback + 1)
+        if n >= (lookback + 1):
+            c_prev = float(close_series.iloc[idx])
+            if c_prev > 0:
+                ret = (c_0 / c_prev) - 1.0
+                weighted_sum += weight * ret
+                weight_sum += weight
+
+    if weight_sum == 0:
+        return np.nan, 0
+
+    rs_raw = weighted_sum / weight_sum
+    rs_eligible = 1 if n >= 253 else 0
+    return rs_raw, rs_eligible
+
+
 def update_database():
     init_db()
-    calculate_market_distribution_days()  # 💡 듀얼 시장 지수 연산 실행
-    
-    base_df = get_pure_exchange_stocks()
-    if base_df.empty: return
+    calculate_market_distribution_days()
 
-    conn = sqlite3.connect('ibd_system.db')
-    
+    base_df = get_pure_exchange_stocks()
+    if base_df.empty:
+        return
+
+    conn = sqlite3.connect("ibd_system.db")
+
     for _, row in base_df.iterrows():
-        conn.execute("INSERT OR IGNORE INTO company_profiles (symbol, industry, description) VALUES (?, ?, ?)", (row['symbol'], row['industry'], ''))
-        conn.execute("UPDATE company_profiles SET industry = ? WHERE symbol = ? AND (industry = 'Unknown' OR industry IS NULL)", (row['industry'], row['symbol']))
+        conn.execute(
+            "INSERT OR IGNORE INTO company_profiles (symbol, industry, description) VALUES (?, ?, ?)",
+            (row["symbol"], row["industry"], ""),
+        )
+        conn.execute(
+            "UPDATE company_profiles SET industry = ? WHERE symbol = ? AND (industry = 'Unknown' OR industry IS NULL)",
+            (row["industry"], row["symbol"]),
+        )
     conn.commit()
 
     master_profiles = pd.read_sql("SELECT symbol, industry FROM company_profiles", conn)
-    base_df = base_df.drop(columns=['industry']).merge(master_profiles, on='symbol', how='left')
-    base_df['industry'] = base_df['industry'].fillna('Unknown')
+    base_df = base_df.drop(columns=["industry"]).merge(master_profiles, on="symbol", how="left")
+    base_df["industry"] = base_df["industry"].fillna("Unknown")
 
-    industry_map = dict(zip(base_df['symbol'], base_df['industry']))
-    name_map = dict(zip(base_df['symbol'], base_df['name']))
-    tickers = base_df['symbol'].tolist()
+    industry_map = dict(zip(base_df["symbol"], base_df["industry"]))
+    name_map = dict(zip(base_df["symbol"], base_df["name"]))
+    tickers = base_df["symbol"].tolist()
     all_results = []
     snapshot_rows = []
-    
-    print(f"🚀 1단계: 전체 {len(tickers)}개 종목 가격 추세 및 한국형 고도화 AD 수급 분석 시작...")
-    
+
+    print(f"🚀 1단계: 전체 {len(tickers)}개 종목 가격 추세(ADV50/RS) 및 AD 수급 분석 시작...")
+
     chunk_size = 100
     for i in range(0, len(tickers), chunk_size):
-        chunk = tickers[i:i + chunk_size]
+        chunk = tickers[i : i + chunk_size]
         try:
-            price_data = yf.download(chunk, period="1y", interval="1d", progress=False, group_by='ticker')
-        except:
-            time.sleep(2); continue
+            price_data = yf.download(
+                chunk, period="1y", interval="1d", progress=False, group_by="ticker"
+            )
+        except Exception:
+            time.sleep(2)
+            continue
 
         for ticker in chunk:
             try:
-                hist = price_data.copy() if len(chunk) == 1 else price_data[ticker].copy() if ticker in price_data.columns.levels[0] else pd.DataFrame()
-                hist = hist.dropna(subset=['Close', 'High', 'Low', 'Volume'])
-                
-                if len(hist) < 65: continue
-
-                p = hist['Close']
-                v = hist['Volume']
-                
-                c_0 = float(p.iloc[-1])
-                adv_50 = float((v.tail(50).mean() * c_0))
-                
-                # [RS 로직] 12개월(252일) 가중 평균 수익률
-                c_63 = float(p.iloc[-63]) if len(p) >= 63 else c_0
-                c_126 = float(p.iloc[-126]) if len(p) >= 126 else c_63
-                c_189 = float(p.iloc[-189]) if len(p) >= 189 else c_126
-                c_252 = float(p.iloc[-252]) if len(p) >= 252 else c_189
-
-                ret_3m = (c_0 - c_63) / c_63 if c_63 != 0 else 0
-                ret_6m = (c_0 - c_126) / c_126 if c_126 != 0 else 0
-                ret_9m = (c_0 - c_189) / c_189 if c_189 != 0 else 0
-                ret_12m = (c_0 - c_252) / c_252 if c_252 != 0 else 0
-                
-                rs_raw = (0.4 * ret_3m) + (0.2 * ret_6m) + (0.2 * ret_9m) + (0.2 * ret_12m)
-
-                # 💡 AD 수급 분석 적용 (65거래일 + CLV 가중치)
-                lookback_days = 65
-                df_ad = hist.tail(lookback_days).copy()
-                
-                if len(df_ad) >= lookback_days:
-                    high_low_range = df_ad["High"] - df_ad["Low"]
-                    high_low_range = high_low_range.replace(0, 1e-5)
-                    
-                    df_ad["CLV"] = ((df_ad["Close"] - df_ad["Low"]) - (df_ad["High"] - df_ad["Close"])) / high_low_range
-                    df_ad["MoneyFlowVolume"] = df_ad["CLV"] * df_ad["Volume"]
-                    
-                    sum_money_flow = df_ad["MoneyFlowVolume"].sum()
-                    total_vol = df_ad["Volume"].sum()
-                    
-                    ad_raw = sum_money_flow / (total_vol + 1e-5)
+                if len(chunk) == 1:
+                    hist = price_data.copy()
+                elif isinstance(price_data.columns, pd.MultiIndex) and ticker in price_data.columns.levels[0]:
+                    hist = price_data[ticker].copy()
                 else:
-                    ad_raw = 0.0
+                    hist = pd.DataFrame()
 
-                industry = industry_map.get(ticker, 'Unknown')
+                hist = hist.dropna(subset=["Close", "High", "Low", "Volume"])
+                if len(hist) < 65:
+                    continue
 
-                all_results.append({'symbol': ticker, 'price': c_0, 'rs_raw': rs_raw, 'industry': industry, 'adv_50': adv_50, 'ad_raw': ad_raw})
-                snapshot_rows.append({'date': datetime.now().strftime('%Y-%m-%d'), 'symbol': ticker, 'company_name': name_map.get(ticker, ticker), 'industry': industry, 'price': c_0, 'volume': float(v.iloc[-1]), 'adv_50': adv_50})
-            except: continue
-        
-        if i % 500 == 0 and i > 0: print(f" > {i}개 완료...")
+                p = hist["Close"]
+                v = hist["Volume"]
+                c_0 = float(p.iloc[-1])
+
+                # 개정 ADV50: 최근 50거래일 일별(Close * Volume) 평균
+                recent_pv = (p.tail(50) * v.tail(50)).dropna()
+                if recent_pv.empty:
+                    continue
+                adv_50 = float(recent_pv.mean())
+
+                # 개정 RS: 유효 구간만 가중 평균 + 253일 미만 분리
+                rs_raw, rs_eligible = compute_rs_raw(p)
+
+                # 개정 AD: 65일 CLV 거래량 가중 비율 + 결측/거래량 0 제외
+                df_ad = hist.tail(65).copy()
+                total_vol = float(df_ad["Volume"].sum())
+                if total_vol > 0 and len(df_ad) >= 65:
+                    hl_range = (df_ad["High"] - df_ad["Low"]).clip(lower=EPS)
+                    clv = ((df_ad["Close"] - df_ad["Low"]) - (df_ad["High"] - df_ad["Close"])) / hl_range
+                    mfv = clv * df_ad["Volume"]
+                    ad_raw = float(mfv.sum() / (total_vol + EPS))
+                    ad_valid = 1
+                else:
+                    ad_raw = np.nan
+                    ad_valid = 0
+
+                industry = industry_map.get(ticker, "Unknown")
+                today_str = datetime.now().strftime("%Y-%m-%d")
+
+                all_results.append(
+                    {
+                        "symbol": ticker,
+                        "price": c_0,
+                        "rs_raw": rs_raw,
+                        "rs_eligible": rs_eligible,
+                        "industry": industry,
+                        "adv_50": adv_50,
+                        "ad_raw": ad_raw,
+                        "ad_valid": ad_valid,
+                    }
+                )
+                snapshot_rows.append(
+                    {
+                        "date": today_str,
+                        "symbol": ticker,
+                        "company_name": name_map.get(ticker, ticker),
+                        "industry": industry,
+                        "price": c_0,
+                        "volume": float(v.iloc[-1]),
+                        "adv_50": adv_50,
+                        "ad_positive": int(ad_valid == 1 and ad_raw > 0),
+                        "rs_eligible": rs_eligible,
+                    }
+                )
+            except Exception:
+                continue
+
+        if i % 500 == 0 and i > 0:
+            print(f" > {i}개 완료...")
         time.sleep(0.5)
 
-    if not all_results: return
-    
-    df = pd.DataFrame(all_results)
-    df['rs_score'] = (df['rs_raw'].rank(pct=True) * 99).astype(int)
-    df['ad_raw'] = df['ad_raw'].fillna(0)
-    df['ad_grade'] = pd.qcut(df['ad_raw'].rank(method='first'), 5, labels=['E', 'D', 'C', 'B', 'A']).astype(str)
+    if not all_results:
+        return
 
-    print("🚀 2단계: FMP 유료 API 기반 SMR(재무) 4대 요소 정밀 수집 진행 중...")
-    
+    df = pd.DataFrame(all_results)
+
+    # RS 점수: rs_eligible == 1인 종목만 1~99 랭크 부여, 미달은 None/NA
+    df["rs_score"] = np.nan
+    elig_mask = (df["rs_eligible"] == 1) & df["rs_raw"].notna()
+    if elig_mask.any():
+        pct = df.loc[elig_mask, "rs_raw"].rank(pct=True, method="average")
+        df.loc[elig_mask, "rs_score"] = np.clip((pct * 98 + 1).round(), 1, 99).astype(int)
+
+    # AD 등급: 유효 종목만 상대 5분위 부여, 결측은 'N/A'
+    df["ad_grade"] = "N/A"
+    ad_mask = (df["ad_valid"] == 1) & df["ad_raw"].notna()
+    if ad_mask.sum() >= 5:
+        ad_ranks = df.loc[ad_mask, "ad_raw"].rank(pct=True, method="average")
+        df.loc[ad_mask, "ad_grade"] = pd.cut(
+            ad_ranks,
+            bins=[-0.001, 0.2, 0.4, 0.6, 0.8, 1.001],
+            labels=["E", "D", "C", "B", "A"],
+        ).astype(str)
+
+    print("🚀 2단계: FMP API 기반 SMR(재무) 4대 요소 정밀 수집 및 결측 분리 진행 중...")
+
     smr_db = pd.read_sql("SELECT * FROM smr_cache", conn)
-    smr_db['last_updated'] = pd.to_datetime(smr_db['last_updated'])
-    df = pd.merge(df, smr_db, on='symbol', how='left')
+    if not smr_db.empty:
+        smr_db["last_updated"] = pd.to_datetime(smr_db["last_updated"], errors="coerce")
+        df = pd.merge(df, smr_db, on="symbol", how="left")
+    else:
+        for col in ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe", "smr_valid", "last_updated"]:
+            df[col] = np.nan
 
     ninety_days_ago = datetime.now() - timedelta(days=90)
-    needs_smr_update = df[((df['sales_growth'].isnull()) | (df['last_updated'] < ninety_days_ago))]['symbol'].tolist()
+    needs_smr_update = df[
+        (df["last_updated"].isna()) | (df["last_updated"] < ninety_days_ago)
+    ]["symbol"].tolist()
 
     if needs_smr_update:
         print(f" > {len(needs_smr_update)}개 종목 재무 데이터 갱신 중 (IS 및 BS 동시 호출)...")
         for idx, ticker in enumerate(needs_smr_update):
             try:
-                url_is = f"https://financialmodelingprep.com/stable/income-statement?symbol={ticker}&period=quarter&limit=5&apikey={FMP_API_KEY}"
-                url_bs = f"https://financialmodelingprep.com/stable/balance-sheet-statement?symbol={ticker}&period=quarter&limit=1&apikey={FMP_API_KEY}"
-                
+                url_is = (
+                    f"https://financialmodelingprep.com/stable/income-statement"
+                    f"?symbol={ticker}&period=quarter&limit=5&apikey={FMP_API_KEY}"
+                )
+                url_bs = (
+                    f"https://financialmodelingprep.com/stable/balance-sheet-statement"
+                    f"?symbol={ticker}&period=quarter&limit=2&apikey={FMP_API_KEY}"
+                )
+
                 res_is = requests.get(url_is, timeout=5)
                 res_bs = requests.get(url_bs, timeout=5)
-                
+
                 if res_is.status_code == 200 and res_bs.status_code == 200:
-                    qf = res_is.json()
-                    bf = res_bs.json()
-                    
-                    if len(qf) >= 1 and len(bf) >= 1:
-                        rev_0 = qf[0].get('revenue') or 0
-                        rev_4 = qf[4].get('revenue') or 0 if len(qf) == 5 else (qf[-1].get('revenue') or 0)
-                        sales_growth = (rev_0 - rev_4) / abs(rev_4) if rev_4 != 0 else 0
-                        
-                        inc_tax = qf[0].get('incomeBeforeTax') or 0
-                        pre_tax_margin = inc_tax / rev_0 if rev_0 != 0 else 0
-                        
-                        net_inc = qf[0].get('netIncome') or 0
-                        after_tax_margin = net_inc / rev_0 if rev_0 != 0 else 0
-                        
-                        ttm_net = sum([(item.get('netIncome') or 0) for item in qf[:4]])
-                        equity = bf[0].get('totalStockholdersEquity') or 0
-                        roe = ttm_net / equity if equity != 0 else 0
-                        
-                        conn.execute("""
-                            INSERT OR REPLACE INTO smr_cache 
-                            (symbol, sales_growth, pre_tax_margin, after_tax_margin, roe, last_updated) 
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """, (ticker, sales_growth, pre_tax_margin, after_tax_margin, roe, datetime.now().strftime('%Y-%m-%d')))
-                        
-                        df.loc[df['symbol'] == ticker, ['sales_growth', 'pre_tax_margin', 'after_tax_margin', 'roe']] = [sales_growth, pre_tax_margin, after_tax_margin, roe]
-            except: pass
-            
+                    qf = res_is.json() or []
+                    bf = res_bs.json() or []
+
+                    # 매출 성장률: 정확히 5개 분기(YoY) 확보 시만 계산
+                    if len(qf) >= 5 and qf[0].get("revenue") is not None and qf[4].get("revenue") not in (None, 0):
+                        rev_0 = float(qf[0]["revenue"])
+                        rev_4 = float(qf[4]["revenue"])
+                        sales_growth = (rev_0 - rev_4) / abs(rev_4)
+                    else:
+                        sales_growth = np.nan
+                        rev_0 = float(qf[0]["revenue"]) if (len(qf) >= 1 and qf[0].get("revenue") not in (None, 0)) else np.nan
+
+                    if len(qf) >= 1 and not np.isnan(rev_0) and rev_0 != 0:
+                        inc_tax = qf[0].get("incomeBeforeTax")
+                        net_inc = qf[0].get("netIncome")
+                        pre_tax_margin = float(inc_tax) / rev_0 if inc_tax is not None else np.nan
+                        after_tax_margin = float(net_inc) / rev_0 if net_inc is not None else np.nan
+                    else:
+                        pre_tax_margin = np.nan
+                        after_tax_margin = np.nan
+
+                    # ROE: TTM 4개 분기 순이익 + 평균 자기자본(자본잠식/결측 시 NaN)
+                    ni_list = [q.get("netIncome") for q in qf[:4]]
+                    if len(qf) >= 4 and all(x is not None for x in ni_list) and len(bf) >= 2:
+                        eq_0 = bf[0].get("totalStockholdersEquity")
+                        eq_1 = bf[1].get("totalStockholdersEquity")
+                        if eq_0 is not None and eq_1 is not None:
+                            avg_equity = (float(eq_0) + float(eq_1)) / 2.0
+                            roe = (sum(float(x) for x in ni_list) / avg_equity) if avg_equity > 0 else np.nan
+                        else:
+                            roe = np.nan
+                    else:
+                        roe = np.nan
+
+                    smr_valid = int(
+                        not any(np.isnan(v) for v in [sales_growth, pre_tax_margin, after_tax_margin, roe])
+                    )
+                    now_str = datetime.now().strftime("%Y-%m-%d")
+
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO smr_cache
+                        (symbol, sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid, last_updated)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (ticker, sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid, now_str),
+                    )
+
+                    mask = df["symbol"] == ticker
+                    df.loc[mask, ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe", "smr_valid"]] = [
+                        sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid
+                    ]
+            except Exception:
+                pass
+
             if (idx + 1) % 100 == 0:
                 conn.commit()
                 print(f"    ... {idx + 1}개 재무 데이터 완료")
             time.sleep(0.4)
         conn.commit()
-            
-    for col in ['sales_growth', 'pre_tax_margin', 'after_tax_margin', 'roe']:
-        df[col] = df[col].fillna(0)
-    
-    df['rank_sg'] = df['sales_growth'].rank(pct=True)
-    df['rank_ptm'] = df['pre_tax_margin'].rank(pct=True)
-    df['rank_atm'] = df['after_tax_margin'].rank(pct=True)
-    df['rank_roe'] = df['roe'].rank(pct=True)
-    
-    df['smr_val'] = df['rank_sg'] + df['rank_ptm'] + df['rank_atm'] + df['rank_roe']
-    df['smr_grade'] = pd.qcut(df['smr_val'].rank(method='first'), 5, labels=['E', 'D', 'C', 'B', 'A']).astype(str)
 
-    ind_rs = df.groupby('industry')['rs_raw'].mean().reset_index(name='ind_rs_raw')
-    ind_rs['industry_rs_score'] = (ind_rs['ind_rs_raw'].rank(pct=True) * 99).astype(int)
-    final_df = pd.merge(df, ind_rs[['industry', 'industry_rs_score']], on='industry')
+    # SMR 등급: fillna(0) 금지, 4개 항목 모두 유효한 종목만 등급 산정
+    df["smr_grade"] = "N/A"
+    smr_cols = ["sales_growth", "pre_tax_margin", "after_tax_margin", "roe"]
+    smr_mask = df[smr_cols].notna().all(axis=1)
 
-    save_cols = ['symbol', 'price', 'rs_score', 'smr_grade', 'ad_grade', 'industry_rs_score', 'industry', 'adv_50']
-    final_df[save_cols].to_sql('repo_results', conn, if_exists='replace', index=False)
+    if smr_mask.sum() >= 5:
+        r_sg = df.loc[smr_mask, "sales_growth"].rank(pct=True, method="average")
+        r_ptm = df.loc[smr_mask, "pre_tax_margin"].rank(pct=True, method="average")
+        r_atm = df.loc[smr_mask, "after_tax_margin"].rank(pct=True, method="average")
+        r_roe = df.loc[smr_mask, "roe"].rank(pct=True, method="average")
 
-    today_str = datetime.now().strftime('%Y-%m-%d')
-    rs_history_df = final_df[['symbol', 'rs_score', 'industry_rs_score']].copy()
-    rs_history_df['date'] = today_str
+        # 마진 중복 완화: PTM/ATM을 0.5씩 묶어 S(0.35), M(0.35), R(0.30) 균형
+        margin_rank = 0.5 * r_ptm + 0.5 * r_atm
+        smr_val = 0.35 * r_sg + 0.35 * margin_rank + 0.30 * r_roe
+        smr_pct = smr_val.rank(pct=True, method="average")
 
-    # 1. 당일 기존 데이터 삭제 후 적재 (동일 날짜 중복 append 방지)
+        df.loc[smr_mask, "smr_grade"] = pd.cut(
+            smr_pct,
+            bins=[-0.001, 0.2, 0.4, 0.6, 0.8, 1.001],
+            labels=["E", "D", "C", "B", "A"],
+        ).astype(str)
+
+    # Industry RS: 최소 종목 수 하한 + log1p(ADV50) 가중 평균 + Breadth80
+    df["weight_adv"] = np.log1p(df["adv_50"].clip(lower=0))
+    ind_rows = []
+    for ind, grp in df.groupby("industry"):
+        valid_grp = grp[grp["rs_raw"].notna()]
+        n_cnt = len(valid_grp)
+        if n_cnt >= MIN_INDUSTRY_STOCKS and valid_grp["weight_adv"].sum() > 0:
+            w_rs = float((valid_grp["rs_raw"] * valid_grp["weight_adv"]).sum() / valid_grp["weight_adv"].sum())
+            breadth_80 = float((valid_grp["rs_score"] >= 80).mean()) if "rs_score" in valid_grp else np.nan
+            ind_rows.append({"industry": ind, "ind_rs_raw": w_rs, "ind_breadth_80": breadth_80, "ind_valid": 1})
+        else:
+            ind_rows.append({"industry": ind, "ind_rs_raw": np.nan, "ind_breadth_80": np.nan, "ind_valid": 0})
+
+    ind_df = pd.DataFrame(ind_rows)
+    ind_df["industry_rs_score"] = np.nan
+    ind_mask = (ind_df["ind_valid"] == 1) & ind_df["ind_rs_raw"].notna()
+    if ind_mask.any():
+        ind_pct = ind_df.loc[ind_mask, "ind_rs_raw"].rank(pct=True, method="average")
+        ind_df.loc[ind_mask, "industry_rs_score"] = np.clip((ind_pct * 98 + 1).round(), 1, 99).astype(int)
+
+    final_df = pd.merge(
+        df,
+        ind_df[["industry", "industry_rs_score", "ind_breadth_80"]],
+        on="industry",
+        how="left",
+    )
+
+    save_cols = [
+        "symbol", "price", "rs_score", "rs_eligible",
+        "smr_grade", "ad_grade", "industry_rs_score", "ind_breadth_80",
+        "industry", "adv_50",
+    ]
+    final_df[save_cols].to_sql("repo_results", conn, if_exists="replace", index=False)
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    rs_history_df = final_df[["symbol", "rs_score", "industry_rs_score"]].copy()
+    rs_history_df["date"] = today_str
+
     conn.execute("DELETE FROM rs_history WHERE date = ?", (today_str,))
-    rs_history_df[['symbol', 'date', 'rs_score', 'industry_rs_score']].to_sql('rs_history', conn, if_exists='append', index=False)
+    rs_history_df[["symbol", "date", "rs_score", "industry_rs_score"]].to_sql(
+        "rs_history", conn, if_exists="append", index=False
+    )
 
     if snapshot_rows:
-        snapshot_df = pd.DataFrame(snapshot_rows).merge(final_df[['symbol', 'ad_grade', 'smr_grade', 'rs_score', 'industry_rs_score']], on='symbol', how='left')
-        snapshot_df.to_sql('security_snapshot', conn, if_exists='replace', index=False)
+        snapshot_df = pd.DataFrame(snapshot_rows).merge(
+            final_df[["symbol", "ad_grade", "smr_grade", "rs_score", "industry_rs_score"]],
+            on="symbol",
+            how="left",
+        )
+        snapshot_df.to_sql("security_snapshot", conn, if_exists="replace", index=False)
 
-    # 2. 기존에 누적된 중복 (symbol, date) 정리 (최신 rowid 1개만 유지)
-    conn.execute("""
+    conn.execute(
+        """
         DELETE FROM rs_history
         WHERE rowid NOT IN (
             SELECT MAX(rowid)
             FROM rs_history
             GROUP BY symbol, date
         )
-    """)
-
-    # 3. 6개월(180일) 초과 rs_history 삭제 및 물리적 압축(VACUUM)
+        """
+    )
     conn.execute("DELETE FROM rs_history WHERE date < date('now', '-180 days')")
     conn.commit()
 
     conn.isolation_level = None
     conn.execute("VACUUM")
     conn.close()
-    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료 (중복 제거, 6개월 초과 이력 정리 및 DB 압축 완료).")
+    print(f"✅ 업데이트 완료! 총 {len(final_df)}개 미국 주식 저장 완료 (결측 분리·가중 산식·DB 압축 완료).")
+
 
 if __name__ == "__main__":
     update_database()
