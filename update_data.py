@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-import yfinance as yf
-import pandas as pd
-import sqlite3
-import time
-import numpy as np
-from datetime import datetime, timedelta
-import requests
+import json
 import os
+import sqlite3
 import sys
+import time
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
 
@@ -16,6 +18,9 @@ if not FMP_API_KEY:
     sys.exit(1)
 else:
     print("🔑 FMP API 키 로드 완료.")
+
+DB_PATH = "ibd_system.db"
+REPORT_PATH = "verify_report.json"
 
 EPS = 1e-5
 MIN_INDUSTRY_STOCKS = 5
@@ -30,7 +35,7 @@ RS_WEIGHTS = {
 
 
 def init_db():
-    conn = sqlite3.connect("ibd_system.db")
+    conn = sqlite3.connect(DB_PATH)
     try:
         cursor = conn.cursor()
 
@@ -86,7 +91,6 @@ def init_db():
                 "CREATE TABLE IF NOT EXISTS rs_history (symbol TEXT, date TEXT, rs_score INTEGER, industry_rs_score INTEGER)"
             )
 
-        # 기본키(index_code, Date)를 유지하는 시장 지수 테이블
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS market_index_daily (
@@ -112,7 +116,7 @@ def init_db():
 def upsert_market_index_daily(df: pd.DataFrame):
     if df.empty:
         return
-    conn = sqlite3.connect("ibd_system.db")
+    conn = sqlite3.connect(DB_PATH)
     try:
         rows = [
             (
@@ -140,13 +144,8 @@ def upsert_market_index_daily(df: pd.DataFrame):
 
 
 def calculate_market_distribution_days():
-    """📈 [미국 듀얼 시장 지수 분석] 나스닥('^IXIC') 및 S&P 500('^GSPC') 매집일/분산일/스톨링 계산 후 DB 저장"""
     print(" 🚀 [0/4] 미국 듀얼 대표 지수(나스닥 '^IXIC' & S&P 500 '^GSPC') 매집일/분산일 분석 중...")
-
-    target_indices = {
-        "NASDAQ": "^IXIC",
-        "SP500": "^GSPC",
-    }
+    target_indices = {"NASDAQ": "^IXIC", "SP500": "^GSPC"}
     combined_dfs = []
 
     for idx_name, ticker in target_indices.items():
@@ -169,7 +168,6 @@ def calculate_market_distribution_days():
             idx_df["IsAccumulation"] = (
                 (idx_df["PctChange"] >= 0.2) & (idx_df["Volume"] > idx_df["PrevVolume"])
             ).astype(int)
-
             idx_df["IsDistribution"] = (
                 (idx_df["PctChange"] <= -0.2) & (idx_df["Volume"] > idx_df["PrevVolume"])
             ).astype(int)
@@ -198,8 +196,7 @@ def calculate_market_distribution_days():
             print(f" ⚠️ {idx_name} 수급 분석 중 오류 발생: {e}")
 
     if combined_dfs:
-        final_idx_df = pd.concat(combined_dfs, ignore_index=True)
-        upsert_market_index_daily(final_idx_df)
+        upsert_market_index_daily(pd.concat(combined_dfs, ignore_index=True))
         print("    ✅ 미국 나스닥 및 S&P 500 시장 지수 매집일/분산일/스톨링 DB 저장 완료(PK 유지)")
 
 
@@ -283,7 +280,6 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
 
     period_end_date = str(qf[0].get("date") or qf[0].get("calendarDate") or "")
 
-    # YoY 매출 성장률: 5개 분기 확보 및 날짜 간격(약 270~460일) 검증
     sales_growth = np.nan
     d0 = parse_date_safe(qf[0].get("date") or qf[0].get("calendarDate"))
     rev_0 = qf[0].get("revenue")
@@ -295,7 +291,6 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
             if 270 <= days_gap <= 460:
                 sales_growth = (float(rev_0) - float(rev_4)) / abs(float(rev_4))
 
-    # 최근 분기 마진
     pre_tax_margin = np.nan
     after_tax_margin = np.nan
     if rev_0 not in (None, 0):
@@ -307,7 +302,6 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
         if ni is not None:
             after_tax_margin = float(ni) / rev_0_f
 
-    # TTM ROE: 4개 분기 순이익 / (기초 bf[4] + 기말 bf[0]) 평균 자기자본
     roe = np.nan
     ni_4 = [q.get("netIncome") for q in qf[:4]]
     if len(qf) >= 4 and all(x is not None for x in ni_4) and len(bf) >= 5:
@@ -324,16 +318,121 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
     return sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid, period_end_date
 
 
+def verify_database(diagnostics: dict):
+    """DB 적재 상태와 대시보드 '0건' 유발 요인을 점검해 콘솔 및 JSON으로 출력."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.cursor()
+        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+
+        report = {
+            "checked_at": datetime.now().isoformat(),
+            "db_path": os.path.abspath(DB_PATH),
+            "db_size_bytes": os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0,
+            "tables": tables,
+            "pipeline_diagnostics": diagnostics,
+            "table_counts": {},
+            "repo_results_summary": {},
+            "top_price_dates": [],
+            "smr_status_counts": {},
+            "smr_grade_counts": {},
+            "ad_grade_counts": {},
+            "potential_zero_row_causes": [],
+        }
+
+        for t in ["repo_results", "security_snapshot", "smr_cache", "rs_history", "market_index_daily"]:
+            if t in tables:
+                report["table_counts"][t] = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            else:
+                report["table_counts"][t] = -1
+
+        if "repo_results" in tables and report["table_counts"]["repo_results"] > 0:
+            repo_df = pd.read_sql("SELECT * FROM repo_results", conn)
+            total = len(repo_df)
+            date_ok_cnt = int(repo_df["date_ok"].fillna(0).eq(1).sum()) if "date_ok" in repo_df else 0
+            rs_elig_cnt = int(repo_df["rs_eligible"].fillna(0).eq(1).sum()) if "rs_eligible" in repo_df else 0
+            rs_non_null = int(repo_df["rs_score"].notna().sum()) if "rs_score" in repo_df else 0
+            ind_non_null = int(repo_df["industry_rs_score"].notna().sum()) if "industry_rs_score" in repo_df else 0
+            smr_ab_cnt = int(repo_df["smr_grade"].isin(["A", "B"]).sum()) if "smr_grade" in repo_df else 0
+            ad_ab_cnt = int(repo_df["ad_grade"].isin(["A", "B"]).sum()) if "ad_grade" in repo_df else 0
+
+            strict_combo = int(
+                (
+                    repo_df.get("date_ok", pd.Series(0, index=repo_df.index)).fillna(0).eq(1)
+                    & repo_df.get("rs_score", pd.Series(np.nan, index=repo_df.index)).notna()
+                    & repo_df.get("industry_rs_score", pd.Series(np.nan, index=repo_df.index)).notna()
+                    & repo_df["smr_grade"].isin(["A", "B"])
+                    & repo_df["ad_grade"].isin(["A", "B"])
+                ).sum()
+            )
+
+            report["repo_results_summary"] = {
+                "total": total,
+                "date_ok_cnt": date_ok_cnt,
+                "rs_eligible_cnt": rs_elig_cnt,
+                "rs_non_null": rs_non_null,
+                "industry_rs_non_null": ind_non_null,
+                "smr_AB_cnt": smr_ab_cnt,
+                "ad_AB_cnt": ad_ab_cnt,
+                "strict_combo_cnt": strict_combo,
+            }
+            if "price_date" in repo_df:
+                vc = repo_df["price_date"].fillna("NULL").value_counts().head(5)
+                report["top_price_dates"] = [{"price_date": k, "cnt": int(v)} for k, v in vc.items()]
+            if "smr_status" in repo_df:
+                report["smr_status_counts"] = repo_df["smr_status"].fillna("NULL").value_counts().to_dict()
+            if "smr_grade" in repo_df:
+                report["smr_grade_counts"] = repo_df["smr_grade"].fillna("NULL").value_counts().to_dict()
+            if "ad_grade" in repo_df:
+                report["ad_grade_counts"] = repo_df["ad_grade"].fillna("NULL").value_counts().to_dict()
+
+            if date_ok_cnt == 0:
+                report["potential_zero_row_causes"].append("date_ok=1 종목이 0개(기준 거래일 불일치)")
+            if rs_non_null == 0:
+                report["potential_zero_row_causes"].append("rs_score 유효 종목이 0개(253거래일 미만 또는 기준일 불일치)")
+            if ind_non_null == 0:
+                report["potential_zero_row_causes"].append("industry_rs_score 유효 종목이 0개(MIN_INDUSTRY_STOCKS 미달)")
+            if strict_combo == 0:
+                report["potential_zero_row_causes"].append("대시보드 AND 필터(date_ok & RS & IndustryRS & SMR A/B & AD A/B) 교집합 0개")
+        else:
+            report["potential_zero_row_causes"].append("repo_results 테이블이 비어 있거나 없음")
+
+        with open(REPORT_PATH, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+
+        print("\n🔎 [검증 리포트 요약]")
+        print(f" - DB 크기: {report['db_size_bytes']:,} bytes | 테이블 건수: {report['table_counts']}")
+        print(f" - repo_results 요약: {report['repo_results_summary']}")
+        print(f" - 상위 price_date: {report['top_price_dates']}")
+        print(f" - SMR 상태/등급: {report['smr_status_counts']} / {report['smr_grade_counts']}")
+        print(f" - AD 등급: {report['ad_grade_counts']}")
+        if report["potential_zero_row_causes"]:
+            print(" - ⚠️ 0건 유발 의심 원인:", report["potential_zero_row_causes"])
+        print(f" - 상세 리포트 저장됨: {REPORT_PATH}")
+    finally:
+        conn.close()
+
+
 def update_database():
     init_db()
     calculate_market_distribution_days()
 
+    diagnostics = {
+        "screener_count": 0,
+        "yf_chunks_failed": 0,
+        "price_rows_collected": 0,
+        "smr_targets": 0,
+        "smr_failed": 0,
+    }
+
     base_df = get_pure_exchange_stocks()
+    diagnostics["screener_count"] = len(base_df)
     if base_df.empty:
-        print("⚠️ 스크리너 종목이 비어 있어 기존 DB를 유지하고 종료합니다.")
+        print("⚠️ 스크리너 종목이 비어 있어 기존 DB를 유지하고 검증만 수행합니다.")
+        verify_database(diagnostics)
         return
 
-    conn = sqlite3.connect("ibd_system.db")
+    conn = sqlite3.connect(DB_PATH)
     try:
         for _, row in base_df.iterrows():
             conn.execute(
@@ -368,6 +467,7 @@ def update_database():
                     chunk, period="2y", interval="1d", progress=False, group_by="ticker"
                 )
             except Exception:
+                diagnostics["yf_chunks_failed"] += 1
                 time.sleep(2)
                 continue
 
@@ -442,23 +542,22 @@ def update_database():
                 print(f" > {i}개 완료...")
             time.sleep(0.5)
 
+        diagnostics["price_rows_collected"] = len(all_results)
         if not all_results:
-            print("⚠️ 유효 가격 데이터가 없어 기존 DB를 유지하고 종료합니다.")
+            print("⚠️ 유효 가격 데이터가 없어 기존 DB를 유지하고 검증만 수행합니다.")
+            verify_database(diagnostics)
             return
 
-        # 공통 기준 거래일: 최빈 거래일(시장 휴장/지연 종목과 분리)
         as_of_date = pd.Series(price_dates).mode().iloc[0]
         df = pd.DataFrame(all_results)
         df["date_ok"] = (df["price_date"] == as_of_date).astype(int)
 
-        # RS 점수: 기준일 일치 + 정식 RS 대상만 1~99 산정
         df["rs_score"] = np.nan
         elig_mask = (df["date_ok"] == 1) & (df["rs_eligible"] == 1) & df["rs_raw"].notna()
         if elig_mask.any():
             pct = df.loc[elig_mask, "rs_raw"].rank(pct=True, method="average")
             df.loc[elig_mask, "rs_score"] = np.clip((pct * 98 + 1).round(), 1, 99).astype(int)
 
-        # AD 등급: 유효 종목 상대 5분위, 결측은 'N/A'
         df["ad_grade"] = "N/A"
         ad_mask = (df["ad_valid"] == 1) & df["ad_raw"].notna()
         if ad_mask.sum() >= 5:
@@ -484,6 +583,7 @@ def update_database():
         needs_smr_update = df[
             (df["last_updated_dt"].isna()) | (df["last_updated_dt"] < cache_cutoff)
         ]["symbol"].tolist()
+        diagnostics["smr_targets"] = len(needs_smr_update)
 
         failed_smr = 0
         if needs_smr_update:
@@ -531,8 +631,8 @@ def update_database():
                     print(f"    ... {idx + 1}개 재무 처리 (실패 누적: {failed_smr})")
                 time.sleep(0.4)
             conn.commit()
+        diagnostics["smr_failed"] = failed_smr
 
-        # STALE 판정: 갱신 실패로 오래된 캐시가 남은 종목은 등급 산정에서 제외
         stale_cutoff = now_dt - timedelta(days=SMR_STALE_MAX_AGE_DAYS)
         df["smr_status"] = np.where(
             df["last_updated_dt"].isna(),
@@ -564,7 +664,6 @@ def update_database():
                 labels=["E", "D", "C", "B", "A"],
             ).astype(str)
 
-        # Industry RS: 기준일 일치 + 정식 RS 대상 + Unknown 제외
         df["weight_adv"] = np.log1p(df["adv_50"].clip(lower=0))
         ind_rows = []
         for ind, grp in df.groupby("industry"):
@@ -622,12 +721,7 @@ def update_database():
             snap_df = pd.DataFrame(snapshot_rows)
             snap_df["date"] = as_of_date
             snap_df = snap_df.merge(
-                final_df[["symbol", "date_ok", "ad_grade", "smr_grade", "smr_status", "industry_rs_score"]],
-                on="symbol",
-                how="left",
-            )
-            snap_df = snap_df.merge(
-                final_df[["symbol", "rs_score"]],
+                final_df[["symbol", "date_ok", "ad_grade", "smr_grade", "smr_status", "industry_rs_score", "rs_score"]],
                 on="symbol",
                 how="left",
             )
@@ -660,6 +754,8 @@ def update_database():
         )
     finally:
         conn.close()
+
+    verify_database(diagnostics)
 
 
 if __name__ == "__main__":
