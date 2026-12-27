@@ -54,6 +54,9 @@ def get_market_distribution_data():
     conn = sqlite3.connect(DB_NAME)
     try:
         df = pd.read_sql("SELECT * FROM market_index_daily ORDER BY Date DESC", conn)
+        if not df.empty:
+            # 같은 거래일 중복 행이 있어도 지수별·날짜별 1행만 유지
+            df = df.drop_duplicates(subset=["index_code", "Date"], keep="first")
     except Exception:
         df = pd.DataFrame()
     finally:
@@ -80,7 +83,7 @@ def get_rs_history(ticker):
 
 @st.cache_data(ttl=86400)
 def translate_text(text):
-    """패키지 충돌 없이 구글 무료 API를 활용해 완벽하고 안정적으로 한글 번역"""
+    """패키지 충돌 없이 구글 무료 API를 활용해 한글 번역"""
     if not text:
         return ""
     try:
@@ -90,7 +93,7 @@ def translate_text(text):
             "sl": "en",
             "tl": "ko",
             "dt": "t",
-            "q": text[:4000]
+            "q": text[:4000],
         }
         res = requests.get(url, params=params, timeout=5)
         if res.status_code == 200:
@@ -121,12 +124,12 @@ def grade_filter_ui(label, session_key, default=None):
         default = ["A", "B", "C", "D", "E"]
     if session_key not in st.session_state:
         st.session_state[session_key] = list(default)
-        
+
     st.markdown(f"**{label}**")
-    
-    top_row = GRADES[:3] # A, B, C
-    bottom_row = GRADES[3:] # D, E
-    
+
+    top_row = GRADES[:3]  # A, B, C
+    bottom_row = GRADES[3:]  # D, E
+
     cols1 = st.columns(len(top_row))
     for i, g in enumerate(top_row):
         with cols1[i]:
@@ -137,7 +140,7 @@ def grade_filter_ui(label, session_key, default=None):
                 else:
                     st.session_state[session_key].append(g)
                 st.rerun()
-                
+
     cols2 = st.columns(len(bottom_row) + 1)
     for i, g in enumerate(bottom_row):
         with cols2[i]:
@@ -148,13 +151,13 @@ def grade_filter_ui(label, session_key, default=None):
                 else:
                     st.session_state[session_key].append(g)
                 st.rerun()
-                
+
     with cols2[-1]:
         all_on = len(st.session_state[session_key]) == len(GRADES)
         if st.button(f"{'●' if all_on else '○'} 전체", key=f"{session_key}_all", use_container_width=True):
             st.session_state[session_key] = [] if all_on else list(GRADES)
             st.rerun()
-            
+
     return st.session_state[session_key]
 
 
@@ -254,7 +257,7 @@ def format_financial_table(raw_list, shift_periods=1):
     df_fin["매출액성장률(%)"] = ((df_fin["revenue"] - prev_rev) / prev_rev.abs()) * 100
     df_fin["영업이익성장률(%)"] = ((df_fin["operatingIncome"] - prev_op) / prev_op.abs()) * 100
 
-    df_fin.rename(columns={"date": "기준일"}, inplace=True)
+    df_fin = df_fin.rename(columns={"date": "기준일"})
     cols = [
         "기준일",
         "매출액($K)",
@@ -293,7 +296,11 @@ def run_dashboard():
         st.header("📊 시장 수급 상태 (오닐 IBD)")
         if not df_market.empty:
             for idx_code in df_market["index_code"].unique():
-                sub_m = df_market[df_market["index_code"] == idx_code].head(25)
+                sub_m = (
+                    df_market[df_market["index_code"] == idx_code]
+                    .sort_values("Date", ascending=False)
+                    .head(25)
+                )
                 acc_cnt = int(sub_m["IsAccumulation"].sum())
                 dist_cnt = int(sub_m["IsDistribution"].sum())
 
@@ -347,8 +354,7 @@ def run_dashboard():
             "adv_50",
             "industry",
         ]
-    ]
-    display_df.rename(
+    ].rename(
         columns={
             "symbol": "종목코드",
             "name": "종목명",
@@ -359,8 +365,7 @@ def run_dashboard():
             "smr_grade": "SMR",
             "ad_grade": "AD등급",
             "industry": "섹터",
-        },
-        inplace=True,
+        }
     )
 
     if is_mobile:
@@ -490,13 +495,13 @@ def run_dashboard():
 
                 st.markdown(
                     f"""
-                - **C (Current Earnings - 분기 실적 및 SMR):** {c_check} (현재 SMR 등급: **{smr_val}**)
-                - **A (Annual Earnings - 연간 성장):** 재무 정보 탭의 연간 YoY 성장률 추이 참고
-                - **N (New New New - 신고가 및 모멘텀):** {n_check} (현재 가중 RS: **{rs_val}**)
-                - **S (Supply & Demand - 수급 및 거래대금):** {s_check} (AD 수급 등급: **{ad_val}**)
-                - **L (Leader vs Laggard - 주도주 여부):** {l_check}
-                - **I (Institutional Sponsorship - 기관 매집):** {i_check}
-                - **M (Market Direction - 시장 방향성):** 사이드바의 오닐 IBD 시장 수급 판정 참고
+- **C (Current Earnings - 분기 실적 및 SMR):** {c_check} (현재 SMR 등급: **{smr_val}**)
+- **A (Annual Earnings - 연간 성장):** 재무 정보 탭의 연간 YoY 성장률 추이 참고
+- **N (New New New - 신고가 및 모멘텀):** {n_check} (현재 가중 RS: **{rs_val}**)
+- **S (Supply & Demand - 수급 및 거래대금):** {s_check} (AD 수급 등급: **{ad_val}**)
+- **L (Leader vs Laggard - 주도주 여부):** {l_check}
+- **I (Institutional Sponsorship - 기관 매집):** {i_check}
+- **M (Market Direction - 시장 방향성):** 사이드바의 오닐 IBD 시장 수급 판정 참고
                 """
                 )
 
