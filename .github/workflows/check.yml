@@ -1,7 +1,0 @@
-- name: Update IBD Database
-        env:
-          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
-        run: python update_data.py
-
-      - name: Check market distribution days (temporary)
-        run: python check_market.py
