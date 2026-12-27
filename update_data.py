@@ -109,6 +109,46 @@ def init_db():
             )
             """
         )
+
+        # 기존 market_index_daily에 PK가 없거나 중복이 쌓인 경우 자동 복구
+        cursor.execute("PRAGMA table_info(market_index_daily)")
+        pk_cols = [info[1] for info in cursor.fetchall() if info[5] > 0]
+        dup_cnt = cursor.execute(
+            "SELECT COUNT(*) - COUNT(DISTINCT index_code || '|' || Date) FROM market_index_daily"
+        ).fetchone()[0]
+
+        if set(pk_cols) != {"index_code", "Date"} or dup_cnt > 0:
+            print(f"💡 market_index_daily PK 복구 및 중복 {dup_cnt}건 제거 중...")
+            conn.execute("DROP TABLE IF EXISTS market_index_daily_new")
+            conn.execute(
+                """
+                CREATE TABLE market_index_daily_new (
+                    index_code TEXT,
+                    Date TEXT,
+                    Close REAL,
+                    Volume REAL,
+                    PrevClose REAL,
+                    PrevVolume REAL,
+                    PctChange REAL,
+                    IsAccumulation INTEGER,
+                    IsDistribution INTEGER,
+                    IsStalling INTEGER,
+                    PRIMARY KEY (index_code, Date)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO market_index_daily_new
+                (index_code, Date, Close, Volume, PrevClose, PrevVolume, PctChange, IsAccumulation, IsDistribution, IsStalling)
+                SELECT index_code, Date, Close, Volume, PrevClose, PrevVolume,
+                       PctChange, IsAccumulation, IsDistribution, IsStalling
+                FROM market_index_daily
+                """
+            )
+            conn.execute("DROP TABLE market_index_daily")
+            conn.execute("ALTER TABLE market_index_daily_new RENAME TO market_index_daily")
+
         conn.commit()
     finally:
         conn.close()
