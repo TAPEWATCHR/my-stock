@@ -37,6 +37,9 @@ jobs:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: python update_data.py
 
+      - name: Check market distribution days (temporary)
+        run: python check_market.py
+        
       - name: Commit and Push
         run: |
           git config --global user.name "GitHub Action"
