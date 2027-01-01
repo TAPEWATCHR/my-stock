@@ -26,6 +26,9 @@ EPS = 1e-5
 MIN_INDUSTRY_STOCKS = 5
 SMR_CACHE_MAX_AGE_DAYS = 90
 SMR_STALE_MAX_AGE_DAYS = 120
+SMR_VALID_RETRY_DAYS = 7
+MIN_COVERAGE_FLOOR = 500
+MIN_COVERAGE_RATIO = 0.8
 RS_WEIGHTS = {
     63: 0.4,
     126: 0.2,
@@ -395,6 +398,182 @@ def compute_smr_from_fmp(qf_raw, bf_raw):
     return sales_growth, pre_tax_margin, after_tax_margin, roe, smr_valid, period_end_date
 
 
+def minimum_coverage_required(universe_size):
+    return max(MIN_COVERAGE_FLOOR, int(MIN_COVERAGE_RATIO * int(universe_size)))
+
+
+def coverage_guard_failed(collected, universe_size):
+    """수집 종목이 최소 기준(80%, 최소 500) 미만이면 True."""
+    return int(collected) < minimum_coverage_required(universe_size)
+
+
+def compute_atr_ratio(high, low, close, short_window: int = 10, long_window: int = 50) -> float:
+    """최근 short일 일평균 True Range ÷ 최근 long일 일평균 True Range (0나누기 방어)."""
+    high = pd.to_numeric(pd.Series(high), errors="coerce").reset_index(drop=True)
+    low = pd.to_numeric(pd.Series(low), errors="coerce").reset_index(drop=True)
+    close = pd.to_numeric(pd.Series(close), errors="coerce").reset_index(drop=True)
+    n = len(close)
+    if n < long_window or n == 0:
+        return np.nan
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1, skipna=True)
+    atr_short = tr.tail(short_window).mean()
+    atr_long = tr.tail(long_window).mean()
+    if pd.isna(atr_short) or pd.isna(atr_long) or float(atr_long) <= 0:
+        return np.nan
+    return float(atr_short / atr_long)
+
+
+def compute_volume_dry_ratio(volume, short_window: int = 10, long_window: int = 50) -> float:
+    """최근 short일 평균 거래량 ÷ 최근 long일 평균 거래량 (0나누기 방어)."""
+    vol = pd.to_numeric(pd.Series(volume), errors="coerce").reset_index(drop=True)
+    if len(vol) < long_window or len(vol) == 0:
+        return np.nan
+    short_avg = vol.tail(short_window).mean()
+    long_avg = vol.tail(long_window).mean()
+    if pd.isna(short_avg) or pd.isna(long_avg) or float(long_avg) <= 0:
+        return np.nan
+    return float(short_avg / long_avg)
+
+
+def compute_trend_template(
+    close,
+    ma_50,
+    ma_150,
+    ma_200,
+    ma_200_up,
+    high_52w,
+    low_52w,
+    rs_score,
+    history_len=252,
+):
+    """미너비니 Trend Template 7조건 + RS>=70(8조건) -> (tt_score, tt_pass)."""
+    vals = [close, ma_50, ma_150, ma_200, high_52w, low_52w]
+    if history_len is None or int(history_len) < 252:
+        return 0, 0
+    if any(v is None or pd.isna(v) for v in vals):
+        return 0, 0
+    close = float(close)
+    ma_50 = float(ma_50)
+    ma_150 = float(ma_150)
+    ma_200 = float(ma_200)
+    high_52w = float(high_52w)
+    low_52w = float(low_52w)
+    up = 1 if (ma_200_up is not None and not pd.isna(ma_200_up) and int(ma_200_up) == 1) else 0
+
+    conditions = [
+        close > ma_150 and close > ma_200,
+        ma_150 > ma_200,
+        up == 1,
+        ma_50 > ma_150 and ma_50 > ma_200,
+        close > ma_50,
+        close >= low_52w * 1.30,
+        close >= high_52w * 0.75,
+    ]
+    tt_score = int(sum(bool(c) for c in conditions))
+    rs_ok = rs_score is not None and not pd.isna(rs_score) and float(rs_score) >= 70
+    tt_pass = int(tt_score == 7 and rs_ok)
+    return tt_score, tt_pass
+
+
+def compute_vcp_ready(tt_pass, atr_ratio, vol_dry_ratio, close, high_52w) -> int:
+    """TT 통과 + ATR 수축/거래량 마름 + 52주 고가 -20% 이내 -> VCP 후보."""
+    if int(tt_pass or 0) != 1:
+        return 0
+    vals = [atr_ratio, vol_dry_ratio, close, high_52w]
+    if any(v is None or pd.isna(v) for v in vals):
+        return 0
+    close = float(close)
+    return int(
+        float(atr_ratio) <= 0.85
+        and float(vol_dry_ratio) <= 0.85
+        and close >= float(high_52w) * 0.80
+    )
+
+
+def apply_trend_template(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    tt_scores, tt_passes, vcp_flags = [], [], []
+    for _, row in df.iterrows():
+        tt_score, tt_pass = compute_trend_template(
+            row.get("price"),
+            row.get("ma_50"),
+            row.get("ma_150"),
+            row.get("ma_200"),
+            row.get("ma_200_up"),
+            row.get("high_52w"),
+            row.get("low_52w"),
+            row.get("rs_score"),
+            history_len=row.get("history_len", 252),
+        )
+        tt_scores.append(tt_score)
+        tt_passes.append(tt_pass)
+        vcp_flags.append(
+            compute_vcp_ready(
+                tt_pass,
+                row.get("atr_ratio"),
+                row.get("vol_dry_ratio"),
+                row.get("price"),
+                row.get("high_52w"),
+            )
+        )
+    df["tt_score"] = tt_scores
+    df["tt_pass"] = tt_passes
+    df["vcp_ready"] = vcp_flags
+    return df
+
+
+def compute_ad_grades(df: pd.DataFrame) -> pd.Series:
+    """AD 등급 백분위: 기준일 일치(date_ok == 1) 종목만 순위에 포함."""
+    grades = pd.Series("N/A", index=df.index, dtype=object)
+    ad_mask = (df["ad_valid"] == 1) & df["ad_raw"].notna() & (df["date_ok"] == 1)
+    if ad_mask.sum() >= 5:
+        ad_ranks = df.loc[ad_mask, "ad_raw"].rank(pct=True, method="average")
+        grades.loc[ad_mask] = pd.cut(
+            ad_ranks,
+            bins=[-0.001, 0.2, 0.4, 0.6, 0.8, 1.001],
+            labels=["E", "D", "C", "B", "A"],
+        ).astype(str)
+    return grades
+
+
+def select_smr_refresh_targets(
+    df: pd.DataFrame,
+    now_dt,
+    cache_max_age_days=SMR_CACHE_MAX_AGE_DAYS,
+    valid_retry_days=SMR_VALID_RETRY_DAYS,
+):
+    """FMP SMR 재수집 대상 선정.
+
+    smr_valid == 0 인 종목은 최근 valid_retry_days(7일) 이내에 시도했으면 제외해
+    구조적 NaN 종목의 매 실행 재호출(쿼터 낭비)을 막는다.
+    """
+    if df is None or df.empty:
+        return []
+    if "last_updated_dt" in df.columns:
+        last_dt = pd.to_datetime(df["last_updated_dt"], errors="coerce")
+    else:
+        last_dt = pd.Series(pd.NaT, index=df.index)
+    cache_cutoff = now_dt - timedelta(days=cache_max_age_days)
+    overdue = last_dt.isna() | (last_dt < cache_cutoff)
+    cols_missing = df[SMR_COLS].isna().any(axis=1) if all(c in df.columns for c in SMR_COLS) else pd.Series(False, index=df.index)
+    if "smr_valid" in df.columns:
+        valid_num = pd.to_numeric(df["smr_valid"], errors="coerce").fillna(0).astype(int)
+    else:
+        valid_num = pd.Series(0, index=df.index, dtype=int)
+    recent_cutoff = now_dt - timedelta(days=valid_retry_days)
+    valid_zero_recent = (valid_num == 0) & last_dt.notna() & (last_dt >= recent_cutoff)
+    needs = (overdue | cols_missing) & ~valid_zero_recent
+    return df.loc[needs, "symbol"].tolist()
+
+
 def verify_database(diagnostics: dict):
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -494,6 +673,7 @@ def update_database():
         "screener_count": 0,
         "yf_chunks_failed": 0,
         "price_rows_collected": 0,
+        "ticker_errors": 0,
         "smr_targets": 0,
         "smr_failed": 0,
     }
@@ -529,6 +709,7 @@ def update_database():
         all_results = []
         snapshot_rows = []
         price_dates = []
+        ticker_errors = 0
 
         print(f"🚀 1단계: 전체 {len(tickers)}개 종목 가격 추세(2Y 수집 / ADV50 / RS) 및 AD 수급 분석 시작...")
 
@@ -559,6 +740,8 @@ def update_database():
 
                     p = hist["Close"]
                     v = hist["Volume"]
+                    high_s = hist["High"]
+                    low_s = hist["Low"]
                     c_0 = float(p.iloc[-1])
                     price_date = pd.to_datetime(hist.index[-1]).strftime("%Y-%m-%d")
                     price_dates.append(price_date)
@@ -581,6 +764,22 @@ def update_database():
                         ad_raw = np.nan
                         ad_valid = 0
 
+                    # Trend Template + VCP 수축 지표
+                    n_hist = len(hist)
+                    ma_50 = float(p.tail(50).mean())
+                    ma_150 = float(p.tail(150).mean()) if n_hist >= 150 else np.nan
+                    ma_200 = float(p.tail(200).mean()) if n_hist >= 200 else np.nan
+                    ma_200_series = p.rolling(200).mean()
+                    ma_200_up = 0
+                    if n_hist >= 221:
+                        prev_ma_200 = ma_200_series.iloc[-22]
+                        if pd.notna(ma_200) and pd.notna(prev_ma_200):
+                            ma_200_up = int(float(ma_200) > float(prev_ma_200))
+                    high_52w = float(high_s.tail(252).max()) if n_hist >= 252 else np.nan
+                    low_52w = float(low_s.tail(252).min()) if n_hist >= 252 else np.nan
+                    atr_ratio = compute_atr_ratio(high_s, low_s, p)
+                    vol_dry_ratio = compute_volume_dry_ratio(v)
+
                     industry = industry_map.get(ticker, "Unknown")
                     all_results.append(
                         {
@@ -593,6 +792,15 @@ def update_database():
                             "adv_50": adv_50,
                             "ad_raw": ad_raw,
                             "ad_valid": ad_valid,
+                            "history_len": int(n_hist),
+                            "ma_50": ma_50,
+                            "ma_150": ma_150,
+                            "ma_200": ma_200,
+                            "ma_200_up": ma_200_up,
+                            "high_52w": high_52w,
+                            "low_52w": low_52w,
+                            "atr_ratio": atr_ratio,
+                            "vol_dry_ratio": vol_dry_ratio,
                         }
                     )
                     snapshot_rows.append(
@@ -609,6 +817,7 @@ def update_database():
                         }
                     )
                 except Exception:
+                    ticker_errors += 1
                     continue
 
             if i % 500 == 0 and i > 0:
@@ -616,10 +825,20 @@ def update_database():
             time.sleep(0.5)
 
         diagnostics["price_rows_collected"] = len(all_results)
-        if not all_results:
-            print("⚠️ 유효 가격 데이터가 없어 기존 DB를 유지하고 검증만 수행합니다.")
-            verify_database(diagnostics)
-            return
+        diagnostics["ticker_errors"] = ticker_errors
+        required_rows = minimum_coverage_required(len(base_df))
+        print(
+            f" > 가격 수집 커버리지: {len(all_results)}/{len(base_df)}종목 "
+            f"(최소 기준 {required_rows}) | 종목별 예외 {ticker_errors}건 | "
+            f"청크 실패 {diagnostics['yf_chunks_failed']}건"
+        )
+        if coverage_guard_failed(len(all_results), len(base_df)):
+            print(
+                f"🚨 수집 커버리지 부족: {len(all_results)}종목 < 최소 기준 {required_rows}종목. "
+                "부분 수집 결과로 백분위를 재계산해 repo_results를 덮어쓰지 않고 "
+                "실패(exit 1)로 중단합니다."
+            )
+            sys.exit(1)
 
         as_of_date = pd.Series(price_dates).mode().iloc[0]
         df = pd.DataFrame(all_results)
@@ -631,15 +850,8 @@ def update_database():
             pct = df.loc[elig_mask, "rs_raw"].rank(pct=True, method="average")
             df.loc[elig_mask, "rs_score"] = np.clip((pct * 98 + 1).round(), 1, 99).astype(int)
 
-        df["ad_grade"] = "N/A"
-        ad_mask = (df["ad_valid"] == 1) & df["ad_raw"].notna()
-        if ad_mask.sum() >= 5:
-            ad_ranks = df.loc[ad_mask, "ad_raw"].rank(pct=True, method="average")
-            df.loc[ad_mask, "ad_grade"] = pd.cut(
-                ad_ranks,
-                bins=[-0.001, 0.2, 0.4, 0.6, 0.8, 1.001],
-                labels=["E", "D", "C", "B", "A"],
-            ).astype(str)
+        df["ad_grade"] = compute_ad_grades(df)
+        df = apply_trend_template(df)
 
         print("🚀 2단계: FMP API 기반 SMR(재무) 캐시 백필·정렬 검증 및 STALE 관리 중...")
 
@@ -655,12 +867,7 @@ def update_database():
                 df[col] = np.nan
 
         now_dt = datetime.now()
-        cache_cutoff = now_dt - timedelta(days=SMR_CACHE_MAX_AGE_DAYS)
-        needs_smr_update = df[
-            (df["last_updated_dt"].isna())
-            | (df["last_updated_dt"] < cache_cutoff)
-            | (df[SMR_COLS].isna().any(axis=1))
-        ]["symbol"].tolist()
+        needs_smr_update = select_smr_refresh_targets(df, now_dt)
         diagnostics["smr_targets"] = len(needs_smr_update)
 
         failed_smr = 0
@@ -784,6 +991,8 @@ def update_database():
             "date", "price_date", "date_ok", "symbol", "price", "rs_score", "rs_eligible",
             "smr_grade", "smr_status", "ad_grade", "industry_rs_score", "ind_breadth_80",
             "industry", "adv_50",
+            "ma_50", "ma_150", "ma_200", "ma_200_up", "high_52w", "low_52w",
+            "tt_score", "tt_pass", "atr_ratio", "vol_dry_ratio", "vcp_ready",
         ]
         final_df[save_cols].to_sql("repo_results", conn, if_exists="replace", index=False)
 

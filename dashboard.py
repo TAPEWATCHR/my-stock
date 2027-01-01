@@ -6,6 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import requests
 import altair as alt
+from market_rules import detect_follow_through_day, evaluate_distribution_days
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "").strip()
 DB_NAME = "ibd_system.db"
@@ -296,13 +297,13 @@ def run_dashboard():
         st.header("📊 시장 수급 상태 (오닐 IBD)")
         if not df_market.empty:
             for idx_code in df_market["index_code"].unique():
-                sub_m = (
-                    df_market[df_market["index_code"] == idx_code]
-                    .sort_values("Date", ascending=False)
-                    .head(25)
-                )
-                acc_cnt = int(sub_m["IsAccumulation"].sum())
-                dist_cnt = int(sub_m["IsDistribution"].sum())
+                sub_m = df_market[df_market["index_code"] == idx_code].sort_values("Date")
+                dist_res = evaluate_distribution_days(sub_m, lookback=25, threshold_pct=5.0)
+                ftd_res = detect_follow_through_day(sub_m, lookback=25, min_day=4, min_pct=1.5)
+                acc_cnt = dist_res["accumulation_count"]
+                dist_cnt = dist_res["effective_count"]
+                expired_cnt = dist_res["expired_count"]
+                stall_cnt = dist_res["stalling_count"]
 
                 status_text = "✅ 정상"
                 if dist_cnt >= 5:
@@ -311,7 +312,18 @@ def run_dashboard():
                     status_text = "⚠️ 경계 (주의 필요)"
 
                 st.markdown(f"**[{idx_code}]** 상태: {status_text}")
-                st.caption(f"최근 25거래일 | 매집일: {acc_cnt}회 | 분산일: {dist_cnt}회")
+                expired_note = f"만료 {expired_cnt}건 제외"
+                if ftd_res["detected"]:
+                    ftd_text = (
+                        f"FTD {ftd_res['date']} "
+                        f"(+{ftd_res['pct_change']:.2f}%, Day {ftd_res['day_number']})"
+                    )
+                else:
+                    ftd_text = "FTD 없음"
+                st.caption(
+                    f"최근 25거래일 | 유효 분산일: {dist_cnt}회 ({expired_note}) | "
+                    f"매집일: {acc_cnt}회 | 스톨링: {stall_cnt}회 | {ftd_text}"
+                )
         else:
             st.info("시장 지수 수급 데이터가 없습니다.")
 
@@ -329,6 +341,9 @@ def run_dashboard():
         smr_sel = grade_filter_ui("SMR 등급", "smr_sel", default=["A", "B", "C", "D", "E"])
         ad_sel = grade_filter_ui("AD 수급 등급", "ad_sel", default=["A", "B", "C", "D", "E"])
 
+        tt_only = st.checkbox("📈 Trend Template 통과만", value=False, key="tt_only")
+        vcp_only = st.checkbox("🌀 VCP 수축 후보만", value=False, key="vcp_only")
+
     mask = (
         (df["price"] >= min_p)
         & (df["rs_score"] >= rs_m)
@@ -338,23 +353,31 @@ def run_dashboard():
         & (df["ad_grade"].isin(ad_sel))
         & (df["industry"].isin(sector_sel))
     )
+    if tt_only and "tt_pass" in df.columns:
+        mask = mask & (pd.to_numeric(df["tt_pass"], errors="coerce").fillna(0) == 1)
+    if vcp_only and "vcp_ready" in df.columns:
+        mask = mask & (pd.to_numeric(df["vcp_ready"], errors="coerce").fillna(0) == 1)
 
     f_df = df[mask].sort_values("rs_score", ascending=False).copy()
     display_df = f_df.copy()
     display_df["adv_50"] = display_df["adv_50"].apply(format_adv)
-    display_df = display_df[
-        [
-            "symbol",
-            "name",
-            "price",
-            "rs_score",
-            "industry_rs_score",
-            "smr_grade",
-            "ad_grade",
-            "adv_50",
-            "industry",
-        ]
-    ].rename(
+    display_base_cols = [
+        "symbol",
+        "name",
+        "price",
+        "rs_score",
+        "industry_rs_score",
+        "smr_grade",
+        "ad_grade",
+        "adv_50",
+        "industry",
+    ]
+    extra_cols = [
+        c
+        for c in ["tt_score", "tt_pass", "vcp_ready", "atr_ratio", "vol_dry_ratio"]
+        if c in display_df.columns
+    ]
+    display_df = display_df[display_base_cols + extra_cols].rename(
         columns={
             "symbol": "종목코드",
             "name": "종목명",
@@ -365,6 +388,11 @@ def run_dashboard():
             "smr_grade": "SMR",
             "ad_grade": "AD등급",
             "industry": "섹터",
+            "tt_score": "TT점수(0~7)",
+            "tt_pass": "TT통과",
+            "vcp_ready": "VCP",
+            "atr_ratio": "ATR수축비",
+            "vol_dry_ratio": "거래량마름비",
         }
     )
 
